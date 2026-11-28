@@ -72,7 +72,7 @@ import thumbs
 import tracing
 from damaged_dialog import DamagedDialog
 from images_dialog import ImagesDialog
-from music_dialog import MusicDialog, distinct_folder_labels
+from music_dialog import MusicDialog
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from worker import (
     DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
@@ -515,6 +515,10 @@ class MainWindow(QMainWindow):
         header.setMinimumSectionSize(40)
         for col, width in enumerate(DEFAULT_COLUMN_WIDTHS):
             self._tree.setColumnWidth(col, width)
+        # Folder paths are the longest text, so Folder is the last column: it takes
+        # all the room that is left and shows more of the path as the window or
+        # the column grows (a narrow column cuts the middle of the path, not the end).
+        header.moveSection(header.visualIndex(2), 3)
         # Long folder names differ at the END ("... (2009)" vs "... (2009) - Copy"),
         # so cut the middle of a long path, never its tail.
         self._tree.setTextElideMode(Qt.ElideMiddle)
@@ -921,12 +925,11 @@ class MainWindow(QMainWindow):
                     + ("  -  DIFFERENT NAMES (check before deleting)" if different_names else "")
                 )
                 item = QTreeWidgetItem([title, "", "", ""])
-                shown_folders = distinct_folder_labels([f["folder"] for f in files])
-                for f, folder_label in zip(files, shown_folders):
+                for f in files:
                     child = QTreeWidgetItem([
                         f["name"],
                         format_size(f["size"]),
-                        folder_label,
+                        f["folder"],
                         format_mtime(f["mtime"]),
                     ])
                     full = os.path.join(f["folder"], f["name"])
@@ -2467,18 +2470,11 @@ def run_selftest(window: MainWindow) -> None:
     window._populate(lp)
     kids = [window._tree.topLevelItem(0).child(i) for i in range(2)]
     assert [k.toolTip(2) for k in kids] == ["/fake/Album (2009)/a.mp3", "/fake/Album (2009) - Copy/a.mp3"]
+    assert [k.text(2) for k in kids] == ["/fake/Album (2009)", "/fake/Album (2009) - Copy"], "Folder shows the full path"
+    assert window._tree.header().visualIndex(2) == window._tree.header().count() - 1, "Folder is the stretching last column"
     window._groups = []
     window._populate([])
 
-    assert distinct_folder_labels(["/a/b/Album (2009)", "/a/b/Album (2009) - Copy"]) == [
-        ".../Album (2009)", ".../Album (2009) - Copy"]
-    assert distinct_folder_labels(["/m/X/X", "/m/X - Copy/X"]) == [".../X/X", ".../X - Copy/X"]
-    assert distinct_folder_labels(["/m/A", "/m/A/sub"])[0].startswith("...") and \
-        distinct_folder_labels(["/m/A/sub"]) == ["/m/A/sub"]
-    _long = distinct_folder_labels(["/m/Dub_-_FX_-_Live_Onda_Streets_Of_Europe/Dub_-_FX_-_Live_Onda_Streets_Of_Europe",
-                                    "/m/Dub_-_FX_-_Live_Onda_Streets_Of_Europe - Copy/Dub_-_FX_-_Live_Onda_Streets_Of_Europe"])
-    assert _long[0] != _long[1] and "Copy" in _long[1] and "Copy" not in _long[0], _long
-    assert distinct_folder_labels(["/x/a", "/y/b"]) == ["/x/a", "/y/b"], "no shared start: unchanged"
 
     # --- columns: draggable, remembered, group titles span the full width ---
     hdr = window._tree.header()

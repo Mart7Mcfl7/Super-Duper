@@ -33,32 +33,6 @@ INTRO = (
 )
 
 
-def distinct_folder_labels(folders: list[str]) -> list[str]:
-    """Folder texts for one group with the shared start removed, so the part that
-    differs ("... (2009)" vs "... (2009) - Copy", or a "- Copy" higher up) is what
-    you see. A leading "..." marks the removed shared start; a single folder is
-    shown in full. The tooltip always holds the full path."""
-    if len(set(folders)) < 2:
-        return list(folders)
-    try:
-        common = os.path.commonpath(folders)
-    except ValueError:
-        return list(folders)
-    if common in ("", os.sep):
-        return list(folders)
-    rels = []
-    for f in folders:
-        rel = os.path.relpath(f, common)
-        rels.append(rel if rel != "." else os.path.basename(common) + " (this level)")
-    # Long folder names that share a long start ("Live_Europe" vs "Live_Europe - Copy"):
-    # drop the shared characters but keep a little context before the first difference.
-    same = 0
-    while same < min(len(r) for r in rels) and len({r[same] for r in rels}) == 1:
-        same += 1
-    cut = same - 10 if same > 14 else 0
-    return ["..." + os.sep + ("..." + r[cut:] if cut else r) for r in rels]
-
-
 def _fmt_size(n: int) -> str:
     value = float(n)
     for unit in ("B", "KB", "MB", "GB"):
@@ -147,7 +121,6 @@ class MusicDialog(QDialog):
             font = top.font(0)
             font.setBold(True)
             top.setFont(0, font)
-            labels = distinct_folder_labels([f["folder"] for f in g["files"]])
             for k, f in enumerate(g["files"]):
                 info = f["info"]
                 star = "★ " if k == g["keeper"] else ""
@@ -155,7 +128,7 @@ class MusicDialog(QDialog):
                     star + f["name"], info.get("format", ""), _fmt_rate(info),
                     _fmt_length(info.get("duration", 0)),
                     " - ".join(x for x in (info.get("artist"), info.get("title")) if x),
-                    info.get("album", ""), _fmt_size(f["size"]), labels[k],
+                    info.get("album", ""), _fmt_size(f["size"]), f["folder"],
                 ])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)          # nothing is selected for the user

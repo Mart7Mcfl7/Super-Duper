@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 import images
-from music_dialog import _fmt_size, distinct_folder_labels
+from music_dialog import _fmt_size
 
 INTRO = (
     "Each group is the same picture saved more than once: resized, re-saved or "
@@ -94,13 +94,12 @@ class ImagesDialog(QDialog):
             font = top.font(0)
             font.setBold(True)
             top.setFont(0, font)
-            labels = distinct_folder_labels([f["folder"] for f in g["files"]])
             for k, f in enumerate(g["files"]):
                 star = k == g["keeper"]
                 child = QTreeWidgetItem([
                     ("★ " if star else "") + f["name"],
                     f"{1 - f['bits'] / images.HASH_BITS:.0%}",
-                    f"{f['width']} x {f['height']}", _fmt_size(f["size"]), labels[k],
+                    f"{f['width']} x {f['height']}", _fmt_size(f["size"]), f["folder"],
                 ])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)           # nothing is selected for the user
