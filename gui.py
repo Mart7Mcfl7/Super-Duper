@@ -405,12 +405,20 @@ class MainWindow(QMainWindow):
         self._trace_btn.clicked.connect(self._on_trace)
         self._safe_delete_btn = QPushButton("Safe delete...")
         self._safe_delete_btn.setToolTip(
-            "Trace the selected files first, add everything with evidence of use "
+            "Trace the TICKED files first (after Verify by content), add everything with evidence of use "
             "(certain or possible) to the safe list so it is kept, then offer to "
             "move only the rest to the Trash."
         )
         self._safe_delete_btn.setEnabled(False)
         self._safe_delete_btn.clicked.connect(self._on_safe_delete)
+        self._safe_add_btn = QPushButton("Add to safe list")
+        self._safe_add_btn.setToolTip(
+            "Protect the highlighted files (or every file of a highlighted group) "
+            "so they can never be trashed. No ticking or tracing needed: click a "
+            "row, or Ctrl/Shift-click several."
+        )
+        self._safe_add_btn.setEnabled(False)
+        self._safe_add_btn.clicked.connect(self._on_add_highlighted_to_safe)
         self._safe_list_btn = QPushButton("Safe list (0)...")
         self._safe_list_btn.setToolTip(
             "Files and folders protected after a trace. View them or remove entries."
@@ -452,6 +460,7 @@ class MainWindow(QMainWindow):
         )
         trace_layout.addWidget(self._trace_btn)
         trace_layout.addWidget(self._safe_delete_btn)
+        trace_layout.addWidget(self._safe_add_btn)
         trace_layout.addWidget(self._safe_list_btn)
         trace_layout.addWidget(self._damaged_btn)
         trace_layout.addWidget(self._music_btn)
@@ -470,6 +479,8 @@ class MainWindow(QMainWindow):
         self._tree.customContextMenuRequested.connect(self._on_tree_context_menu)
         self._tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
         self._tree.itemChanged.connect(self._on_tree_item_changed)
+        self._tree.setSelectionMode(QTreeWidget.ExtendedSelection)
+        self._tree.itemSelectionChanged.connect(self._refresh_trace_buttons)
         layout.addWidget(self._tree, stretch=1)
         self._tree.verticalScrollBar().valueChanged.connect(lambda _v: self._schedule_thumbnails())
         self._tree.expanded.connect(lambda _i: self._schedule_thumbnails())
@@ -770,7 +781,7 @@ class MainWindow(QMainWindow):
             self._trash_btn.setEnabled(False)
         self._cancel_btn.setEnabled(scanning)
         if scanning:
-            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_list_btn,
+            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
                         self._damaged_btn, self._music_btn):
                 btn.setEnabled(False)
         if scanning:
@@ -977,6 +988,7 @@ class MainWindow(QMainWindow):
         self._safe_delete_btn.setEnabled(
             idle and self._verified and len(self._selected_paths()) > 0
         )
+        self._safe_add_btn.setEnabled(idle and bool(self._highlighted_paths()))
         self._safe_list_btn.setEnabled(idle)
         self._damaged_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._music_btn.setEnabled(idle and self._folder_list.count() > 0)
@@ -1350,6 +1362,36 @@ class MainWindow(QMainWindow):
                 "music files",
             )
 
+    def _highlighted_paths(self, extra=None) -> list[str]:
+        """Paths of the highlighted file rows (a highlighted group row = all its files)."""
+        items = list(self._tree.selectedItems())
+        if extra is not None and extra not in items:
+            items = [extra]
+        paths: list[str] = []
+        for item in items:
+            rows = [item.child(i) for i in range(item.childCount())] if item.parent() is None else [item]
+            for row in rows:
+                folder = row.data(0, Qt.UserRole)
+                if folder:
+                    p = os.path.join(folder, row.text(0))
+                    if p not in paths:
+                        paths.append(p)
+        return paths
+
+    def _on_add_highlighted_to_safe(self, extra=None) -> None:
+        """Put the highlighted files on the safe list (kept, never trashable)."""
+        if self._is_busy():
+            return
+        paths = self._highlighted_paths(extra if not isinstance(extra, bool) else None)
+        if not paths:
+            return
+        new = [p for p in paths if p not in self._safe_files]
+        self._add_to_safe_list(set(paths), set())
+        self._status_label.setText(
+            f"Safe list: added {len(new)} file(s), {len(self._safe_files)} files, "
+            f"{len(self._safe_dirs)} folders protected"
+        )
+
     def _on_safe_list(self) -> None:
         if self._is_busy():
             return
@@ -1639,7 +1681,7 @@ class MainWindow(QMainWindow):
         self._select_btn.setEnabled(not trashing)
         self._cancel_btn.setEnabled(trashing)
         if trashing:
-            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_list_btn,
+            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
                         self._damaged_btn, self._music_btn):
                 btn.setEnabled(False)
         if trashing:
@@ -1666,6 +1708,7 @@ class MainWindow(QMainWindow):
         open_folder_action = menu.addAction("Open containing folder")
         copy_path_action = menu.addAction("Copy full path")
         trace_action = menu.addAction("Trace usage of this file")
+        safe_action = menu.addAction("Add to safe list")
         chosen = menu.exec(self._tree.viewport().mapToGlobal(pos))
         if chosen == open_file_action:
             self._open_file(item)
@@ -1673,6 +1716,8 @@ class MainWindow(QMainWindow):
             self._open_containing_folder(item)
         elif chosen == copy_path_action:
             self._copy_full_path(item)
+        elif chosen == safe_action:
+            self._on_add_highlighted_to_safe(item)
         elif chosen == trace_action:
             self._start_trace(
                 [os.path.join(item.data(0, Qt.UserRole), item.text(0))], safe_delete=False
@@ -2266,6 +2311,33 @@ def run_selftest(window: MainWindow) -> None:
         f"selection should cover only the drawn groups, got {len(window._selected_paths())}"
     )
     window._clear_selection()
+
+    # --- highlighted rows can be put on the safe list without ticking/verifying ---
+    sg = [{
+        "title": "s", "size": 5,
+        "files": [
+            {"name": "a.bin", "size": 5, "folder": "/fake/x", "mtime": 1000.0},
+            {"name": "a.bin", "size": 5, "folder": "/fake/y", "mtime": 2000.0},
+        ],
+    }]
+    window._groups = sg
+    window._verified = False
+    window._safe_files = set()
+    window._populate(sg)
+    window._tree.clearSelection()
+    window._refresh_trace_buttons()
+    assert not window._safe_add_btn.isEnabled(), "nothing highlighted: button must be off"
+    assert not window._safe_delete_btn.isEnabled(), "Safe delete still needs ticked+verified"
+    window._tree.topLevelItem(0).child(0).setSelected(True)
+    assert window._safe_add_btn.isEnabled(), "a highlighted file row must enable Add to safe list"
+    window._safe_add_btn.click()
+    assert window._safe_files == {"/fake/x/a.bin"}, window._safe_files
+    window._tree.clearSelection()
+    window._tree.topLevelItem(0).setSelected(True)  # highlighted group row = all its files
+    assert window._safe_add_btn.isEnabled()
+    window._safe_add_btn.click()
+    assert window._safe_files == {"/fake/x/a.bin", "/fake/y/a.bin"}, window._safe_files
+    window._safe_files = set()
     window._groups = []
     window._populate([])
 
