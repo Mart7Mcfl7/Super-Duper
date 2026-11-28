@@ -21,10 +21,19 @@ Requires Python 3 and a desktop session (the GUI uses PySide6).
 
     git clone https://github.com/Mart7Mcfl7/Super-Duper.git
     cd Super-Duper
-    python -m venv .venv
-    .venv/bin/pip install -r requirements.txt
-    .venv/bin/pip install -r requirements-audio.txt    # optional: music duplicates
     ./run.sh
+
+On the first run `run.sh` offers to create its own `.venv` and install the required packages (`PySide6-Essentials` and `blake3`, pip only, no `sudo`), then starts the app. Answer `n` and it prints the manual commands instead:
+
+    python3 -m venv .venv
+    .venv/bin/pip install -r requirements.txt
+
+Optional extras, installed the same way (the app tells you if a button needs one):
+
+    .venv/bin/pip install -r requirements-audio.txt     # music duplicates (av, numpy, mutagen)
+    .venv/bin/pip install -r requirements-images.txt    # similar pictures (numpy)
+
+On Debian/Ubuntu the venv module can be a separate package (`sudo apt install python3-venv`).
 
 ## Quick start
 1. **Add Folder...** (try a small one first), then **Scan**.

@@ -18,6 +18,16 @@ from datetime import datetime
 
 from collections import OrderedDict
 
+try:  # a friendly message instead of a bare traceback when the basics are missing
+    import PySide6  # noqa: F401
+    import blake3  # noqa: F401
+except ImportError as _exc:
+    sys.exit(
+        f"Super Duper cannot start: {_exc}.\n"
+        "Install the required packages with:  pip install -r requirements.txt\n"
+        "(or just run ./run.sh, which sets everything up)."
+    )
+
 from PySide6.QtCore import (
     Qt,
     QEventLoop,
