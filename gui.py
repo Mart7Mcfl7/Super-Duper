@@ -2437,6 +2437,17 @@ def run_selftest(window: MainWindow) -> None:
     )
     window._clear_selection()
 
+    # --- overlapping scan folders (a folder listed twice, or inside another) never double-list files ---
+    import scanner as _scanner
+    _sub = [os.path.join(testdata, d) for d in sorted(os.listdir(testdata))
+            if os.path.isdir(os.path.join(testdata, d))][:1]
+    _once, _ = _scanner.scan([testdata], [])
+    for _roots in ([testdata, testdata], [testdata] + _sub, _sub + [testdata]):
+        _got, _ = _scanner.scan(_roots, [])
+        assert sorted(e.path for e in _got) == sorted(e.path for e in _once), (
+            f"overlapping roots {_roots} listed files twice or lost some"
+        )
+
     # --- similar pictures dialog: nothing pre-selected, keepers never auto-ticked ---
     ig = [{"title": "a.jpg", "score": 0.95, "keeper": 1, "files": [
         {"path": "/fake/a/small.jpg", "name": "small.jpg", "folder": "/fake/a", "size": 10,

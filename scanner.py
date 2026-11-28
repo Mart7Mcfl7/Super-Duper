@@ -101,6 +101,8 @@ def scan(
     """
     entries: list[FileEntry] = []
     skipped = 0
+    visited_dirs: set[str] = set()   # overlapping roots must not scan a folder twice
+    root_files: set[str] = set()
     last_progress = time.monotonic()
 
     is_linux = sys.platform.startswith("linux")
@@ -126,6 +128,9 @@ def scan(
                 except OSError:
                     is_link_or_junction = True
             if os.path.isfile(abs_root) and not is_link_or_junction:
+                if abs_root in root_files:
+                    continue
+                root_files.add(abs_root)
                 # A root pointing directly at a file: record it.
                 try:
                     st = os.stat(abs_root)
@@ -157,6 +162,9 @@ def scan(
             break
 
         current_dir = stack.pop()
+        if current_dir in visited_dirs:
+            continue  # same folder reached twice (a root listed twice, or a root inside another root)
+        visited_dirs.add(current_dir)
 
         if (
             skip_projects
@@ -251,7 +259,10 @@ def scan(
             except Exception:
                 pass
 
-    return entries, skipped
+    unique: dict[str, FileEntry] = {}
+    for entry in entries:       # last guard: a path is never listed twice
+        unique.setdefault(entry.path, entry)
+    return list(unique.values()), skipped
 
 
 if __name__ == "__main__":
