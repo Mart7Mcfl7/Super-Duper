@@ -2312,6 +2312,20 @@ def run_selftest(window: MainWindow) -> None:
     )
     window._clear_selection()
 
+    # --- trace results dialog: highlighted rows can be added even with no evidence ---
+    from trace_dialog import TraceResultsDialog
+    res = {"/fake/p/one.bin": [], "/fake/p/two.bin": []}
+    dlg = TraceResultsDialog(res, [], ["/fake"], False)
+    assert not dlg._add_btn.isEnabled(), "no evidence and nothing highlighted: button off"
+    dlg._tree.topLevelItem(0).setSelected(True)
+    assert dlg._add_btn.isEnabled(), "highlighting a no-evidence row must enable the button"
+    assert dlg.entries() == ({dlg._tree.topLevelItem(0).text(0)}, set()), dlg.entries()
+    dlg._tree.selectAll()
+    assert dlg.entries()[0] == set(res), dlg.entries()
+    dlg._tree.clearSelection()
+    assert not dlg._add_btn.isEnabled()
+    dlg.deleteLater()
+
     # --- highlighted rows can be put on the safe list without ticking/verifying ---
     sg = [{
         "title": "s", "size": 5,

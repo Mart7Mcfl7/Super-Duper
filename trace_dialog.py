@@ -78,6 +78,8 @@ class TraceResultsDialog(QDialog):
                 )
                 top.addChild(child)
             self._tree.addTopLevelItem(top)
+        self._tree.setSelectionMode(QTreeWidget.ExtendedSelection)
+        self._tree.itemSelectionChanged.connect(self._refresh_preview)
         layout.addWidget(self._tree, stretch=1)
 
         for note in notes:
@@ -99,16 +101,41 @@ class TraceResultsDialog(QDialog):
         layout.addWidget(buttons)
         self._refresh_preview()  # after the Add button exists
 
+    def highlighted_files(self) -> set:
+        """Files whose rows are highlighted (a highlighted evidence row = its file)."""
+        files = set()
+        for item in self._tree.selectedItems():
+            top = item.parent() or item
+            files.add(top.text(0))
+        return files
+
     def entries(self) -> tuple[set, set]:
-        """(files, folders) that 'Add to safe list' would protect."""
+        """(files, folders) that 'Add to safe list' would protect.
+
+        Highlighted rows win: exactly those files, whether or not evidence was
+        found (the user's own choice). With nothing highlighted, everything with
+        evidence of use is added, as before.
+        """
+        chosen = self.highlighted_files()
+        if chosen:
+            return chosen, set()
         return tracing.safe_entries(self._results, self._roots, self._protect_folders)
 
     def _refresh_preview(self) -> None:
         files, folders = self.entries()
-        self._preview.setText(
-            f"Adding to the safe list protects {len(files)} files and "
-            f"{len(folders)} folders (they can no longer be moved to the Trash)."
-        )
+        if self.highlighted_files():
+            self._preview.setText(
+                f"Adding the {len(files)} highlighted file(s) to the safe list "
+                "(they can no longer be moved to the Trash)."
+            )
+            self._add_btn.setText("Add highlighted to safe list")
+        else:
+            self._preview.setText(
+                f"Adding to the safe list protects {len(files)} files and "
+                f"{len(folders)} folders (they can no longer be moved to the Trash). "
+                "Highlight rows to choose files yourself."
+            )
+            self._add_btn.setText("Add to safe list")
         self._add_btn.setEnabled(bool(files or folders))
 
 
