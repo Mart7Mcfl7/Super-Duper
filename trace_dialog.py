@@ -57,6 +57,15 @@ class TraceResultsDialog(QDialog):
             "with no evidence of use."
         )
         layout.addWidget(self._summary)
+        how = QLabel(
+            "<b>Safe list:</b> files on it are kept and can never be moved to the "
+            "Trash. <b>No row highlighted:</b> Add to safe list adds every file "
+            "where evidence of use was found. <b>Highlight rows</b> (Ctrl/Shift-click "
+            "for several) to add just those files yourself, even when no evidence "
+            "was found."
+        )
+        how.setWordWrap(True)
+        layout.addWidget(how)
 
         self._tree = QTreeWidget()
         self._tree.setHeaderLabels(["File", "Result", "Evidence"])
