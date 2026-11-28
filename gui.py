@@ -80,6 +80,7 @@ from worker import (
 
 WINDOW_TITLE = "Super Duper"
 WINDOW_SIZE = (1100, 700)
+DEFAULT_COLUMN_WIDTHS = (560, 90, 380, 150)  # Name, Size, Folder, Modified
 
 # At most this many groups (largest first) are drawn in the tree. Huge result
 # sets froze the window; the full list stays in memory for Verify and Export.
@@ -507,8 +508,13 @@ class MainWindow(QMainWindow):
         self._tree = QTreeWidget()
         self._tree.setHeaderLabels(["Name", "Size", "Folder", "Modified"])
         header = self._tree.header()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        # Columns are draggable (drag a divider; double-click it to fit the contents)
+        # and the widths are remembered between runs.
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(True)
+        header.setMinimumSectionSize(40)
+        for col, width in enumerate(DEFAULT_COLUMN_WIDTHS):
+            self._tree.setColumnWidth(col, width)
         # Long folder names differ at the END ("... (2009)" vs "... (2009) - Copy"),
         # so cut the middle of a long path, never its tail.
         self._tree.setTextElideMode(Qt.ElideMiddle)
@@ -945,6 +951,8 @@ class MainWindow(QMainWindow):
                     item.addChild(child)
                 items.append(item)
             self._tree.addTopLevelItems(items)
+            for top in items:
+                top.setFirstColumnSpanned(True)  # group title uses the full width, never cut off
             self._tree.expandAll()
         finally:
             self._tree.blockSignals(False)
@@ -2003,6 +2011,7 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         """Persist geometry, folder list, mode, checkboxes and last export folder."""
         self._settings.setValue("geometry", self.saveGeometry())
+        self._settings.setValue("tree_header", self._tree.header().saveState())
         folders = [
             self._folder_list.item(i).text()
             for i in range(self._folder_list.count())
@@ -2033,6 +2042,12 @@ class MainWindow(QMainWindow):
         geometry = self._settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
+        state = self._settings.value("tree_header", None)
+        if state:
+            try:
+                self._tree.header().restoreState(state)
+            except Exception:
+                pass  # a bad saved layout must never stop the app starting
         # Qt hands back None (stored as @Invalid()) for an empty saved list.
         folders = self._settings.value("folders", []) or []
         if isinstance(folders, str):
@@ -2464,6 +2479,20 @@ def run_selftest(window: MainWindow) -> None:
                                     "/m/Dub_-_FX_-_Live_Onda_Streets_Of_Europe - Copy/Dub_-_FX_-_Live_Onda_Streets_Of_Europe"])
     assert _long[0] != _long[1] and "Copy" in _long[1] and "Copy" not in _long[0], _long
     assert distinct_folder_labels(["/x/a", "/y/b"]) == ["/x/a", "/y/b"], "no shared start: unchanged"
+
+    # --- columns: draggable, remembered, group titles span the full width ---
+    hdr = window._tree.header()
+    assert all(hdr.sectionResizeMode(i) == QHeaderView.Interactive for i in range(3)), "columns must be draggable"
+    window._groups = lp
+    window._populate(lp)
+    assert window._tree.topLevelItem(0).isFirstColumnSpanned(), "group row should span all columns"
+    window._tree.setColumnWidth(1, 123)
+    window._save_settings()
+    window._tree.setColumnWidth(1, 50)
+    window._load_settings()
+    assert window._tree.columnWidth(1) == 123, window._tree.columnWidth(1)
+    window._groups = []
+    window._populate([])
 
     # --- overlapping scan folders (a folder listed twice, or inside another) never double-list files ---
     import scanner as _scanner

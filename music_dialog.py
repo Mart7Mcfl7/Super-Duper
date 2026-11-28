@@ -168,6 +168,7 @@ class MusicDialog(QDialog):
                     child.setFont(0, kf)
                 top.addChild(child)
             self._tree.addTopLevelItem(top)
+            top.setFirstColumnSpanned(True)  # group title uses the full width
         self._tree.expandAll()
         self._tree.blockSignals(False)
         self._count.setText(f"  {len(shown)} of {len(self.groups)} groups")

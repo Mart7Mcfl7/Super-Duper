@@ -115,6 +115,7 @@ class ImagesDialog(QDialog):
                 top.addChild(child)
                 self._pending.append(child)
             self._tree.addTopLevelItem(top)
+            top.setFirstColumnSpanned(True)  # group title uses the full width
         self._tree.expandAll()
         self._tree.blockSignals(False)
         self._update_buttons()
