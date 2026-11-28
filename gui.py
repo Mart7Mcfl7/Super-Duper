@@ -67,7 +67,7 @@ from worker import (
     DamagedWorker, HashWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
 )
 
-WINDOW_TITLE = "Duplicate File Finder"
+WINDOW_TITLE = "Super Duper"
 WINDOW_SIZE = (1100, 700)
 
 # At most this many groups (largest first) are drawn in the tree. Huge result
@@ -179,7 +179,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._settings = (
             settings if settings is not None
-            else QSettings("DupeFinder", "DuplicateFileFinder")
+            else QSettings("SuperDuper", "SuperDuper")
         )
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(*WINDOW_SIZE)
@@ -2303,6 +2303,10 @@ def _install_crash_handler() -> None:
 def main() -> int:
     """Entry point. Runs selftest or the normal window."""
     app = QApplication.instance() or QApplication(sys.argv)
+    # Name the app explicitly: the data folder is ~/.local/share/super-duper/.
+    # (Before the rename it was left unset and fell back to "gui.py".)
+    app.setApplicationName("super-duper")
+    app.setApplicationDisplayName(WINDOW_TITLE)
 
     if "--selftest" in sys.argv:
         tmpdir = tempfile.mkdtemp()
@@ -2326,6 +2330,13 @@ def main() -> int:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     _install_crash_handler()
+    # Bring Undo history, music cache and settings over from the old
+    # "Duplicate File Finder" locations (copy only, old files are kept).
+    from migrate import migrate_legacy
+    try:
+        migrate_legacy()
+    except OSError as exc:
+        sys.stderr.write(f"Could not migrate old data: {exc}\n")
     window = MainWindow()
     window.show()
     return app.exec()

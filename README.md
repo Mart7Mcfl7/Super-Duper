@@ -12,6 +12,10 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 - **Damaged-copy review**: finds images that will not open but have a readable twin.
 - **Needs only `pip`**: no `sudo`, no system packages, no separate FFmpeg.
 
+## Screenshots
+![Duplicate pictures with thumbnails](Screenshots/Duplicate%20picture%20finder.png)
+![Duplicate music review](Screenshots/Duplicate%20music.jpg)
+
 ## Install
 Requires Python 3 and a desktop session (the GUI uses PySide6).
 
@@ -40,7 +44,7 @@ For music, use **Find music duplicates...** and start with one folder rather tha
 - Groups whose files have **different names** are labelled, and the Trash confirmation warns about them (programs often load identical files by name).
 - System folders (`/usr`, `/etc`, `/opt`, `/var`, ...) are always protected.
 - Empty files are never auto-selected, "Include empty files" always starts unticked, and the confirmation warns if any are included.
-- **Undo last Trash** restores the most recent run. It never overwrites, and it can't restore files you already emptied from the Trash. Each move is logged with its Trash location (`trash-log.txt` in the app data folder).
+- **Undo last Trash** restores the most recent run. It never overwrites, and it can't restore files you already emptied from the Trash. Each move is logged with its Trash location (`trash-log.txt` in the app data folder, `~/.local/share/super-duper/` on Linux).
 - **Trace usage** looks for evidence that something depends on a file: open in a running program, symlinks, system packages, git, and text files that mention its name. **Safe delete** traces the selection, adds everything with evidence to the **Safe list** (kept, never trashable), then offers to trash only the rest. The Safe list is editable. No evidence does not prove a file is unused.
 - **Thumbnails** (checkbox, on by default) show a small preview next to image files, loaded in the background for the visible rows only. Double-click (or right-click, Open file) opens the file in your default app to compare copies.
 - **Find damaged copies** lists images that cannot be opened but have a readable file of the same name and a similar size (default within 5%, adjustable), with the twin's thumbnail. Nothing is pre-selected; chosen files go to the Trash (Undo works). Unreadable images also show a `?` marker in the main tree. A same-named twin is a strong hint, not proof that it is the same picture.
@@ -49,7 +53,7 @@ For music, use **Find music duplicates...** and start with one folder rather tha
 
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
-`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `music.py` (the last two need the audio packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `migrate.py`, `music.py` (the last two need the audio packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
 
 ## Music duplicates (optional)
 The base app needs only `requirements.txt`. Music matching needs three more packages, all plain `pip` wheels (no system packages, no `sudo`, no separate FFmpeg install - PyAV bundles it):
@@ -71,3 +75,6 @@ This is a beta. Bug reports and ideas are welcome as GitHub issues. If you repor
 
 ## License
 MIT, see [LICENSE](LICENSE).
+
+## Upgrading from "Duplicate File Finder"
+Early builds were called Duplicate File Finder and kept their data in `~/.local/share/gui.py/` and `~/.config/DupeFinder/`. On first start Super Duper **copies** your Undo history, music cache and settings to `~/.local/share/super-duper/` and `~/.config/SuperDuper/` (never overwriting anything already there). The old files are left in place as a backup and can be deleted once you are happy.
