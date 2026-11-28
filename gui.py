@@ -61,10 +61,11 @@ import export
 import thumbs
 import tracing
 from damaged_dialog import DamagedDialog
+from images_dialog import ImagesDialog
 from music_dialog import MusicDialog
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from worker import (
-    DamagedWorker, HashWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
+    DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
 )
 
 WINDOW_TITLE = "Super Duper"
@@ -229,6 +230,10 @@ class MainWindow(QMainWindow):
         self._damaged_roots: list[str] = []
         self._music_thread: QThread | None = None
         self._music_worker: MusicWorker | None = None
+        self._images_thread: QThread | None = None
+        self._images_worker: ImageWorker | None = None
+        self._images_done = False
+        self._images_roots: list[str] = []
         self._music_done = False
         self._music_roots: list[str] = []
         self._safe_files: set[str] = set()
@@ -450,6 +455,23 @@ class MainWindow(QMainWindow):
             "Normal = the same recording in another encoding. Loose = also close "
             "versions (e.g. slightly different edits); expect some false matches."
         )
+        self._images_btn = QPushButton("Find similar pictures...")
+        self._images_btn.setToolTip(
+            "Find the same picture saved more than once: resized, re-saved or "
+            "recompressed copies that a byte-for-byte check cannot see. Matches are "
+            "by look, so you review them with thumbnails. Needs numpy "
+            "(pip install -r requirements-images.txt). Results are cached."
+        )
+        self._images_btn.setEnabled(False)
+        self._images_btn.clicked.connect(self._on_find_images)
+        self._images_sens = QComboBox()
+        self._images_sens.addItems(["Strict", "Normal", "Loose"])
+        self._images_sens.setCurrentText("Normal")
+        self._images_sens.setToolTip(
+            "How alike two pictures must look. Strict = nearly identical (recompressed "
+            "or resized copies). Normal = also small edits. Loose = more edits; "
+            "expect some false matches."
+        )
         self._safe_whole_folders = QCheckBox("Safe-list whole folders for 'possibly used' files")
         self._safe_whole_folders.setChecked(True)
         self._safe_whole_folders.setToolTip(
@@ -465,6 +487,8 @@ class MainWindow(QMainWindow):
         trace_layout.addWidget(self._damaged_btn)
         trace_layout.addWidget(self._music_btn)
         trace_layout.addWidget(self._music_sens)
+        trace_layout.addWidget(self._images_btn)
+        trace_layout.addWidget(self._images_sens)
         trace_layout.addWidget(self._safe_whole_folders)
         trace_layout.addStretch()
         layout.addWidget(trace_row)
@@ -631,6 +655,8 @@ class MainWindow(QMainWindow):
             self._damaged_worker.cancel()
         if self._music_worker is not None:
             self._music_worker.cancel()
+        if self._images_worker is not None:
+            self._images_worker.cancel()
 
     def _on_progress(self, files_found: int, current_dir: str) -> None:
         """Update the status label from the worker's progress signal."""
@@ -782,7 +808,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(scanning)
         if scanning:
             for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn):
+                        self._damaged_btn, self._music_btn, self._images_btn):
                 btn.setEnabled(False)
         if scanning:
             self._progress.show()
@@ -803,6 +829,7 @@ class MainWindow(QMainWindow):
             ("_trace_thread", "_trace_worker"),
             ("_damaged_thread", "_damaged_worker"),
             ("_music_thread", "_music_worker"),
+            ("_images_thread", "_images_worker"),
         ):
             thread = getattr(self, thread_attr)
             worker = getattr(self, worker_attr)
@@ -946,6 +973,7 @@ class MainWindow(QMainWindow):
             or self._trace_thread is not None
             or self._damaged_thread is not None
             or self._music_thread is not None
+            or self._images_thread is not None
         )
 
     def _selected_paths(self) -> set:
@@ -992,6 +1020,7 @@ class MainWindow(QMainWindow):
         self._safe_list_btn.setEnabled(idle)
         self._damaged_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._music_btn.setEnabled(idle and self._folder_list.count() > 0)
+        self._images_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._safe_list_btn.setText(
             f"Safe list ({len(self._safe_files) + len(self._safe_dirs)})..."
         )
@@ -1362,6 +1391,88 @@ class MainWindow(QMainWindow):
                 "music files",
             )
 
+    # --- similar pictures ---
+
+    def _on_find_images(self) -> None:
+        """Search the scan folders for near-duplicate pictures (same picture, resized/re-saved)."""
+        if self._is_busy():
+            return
+        try:
+            import numpy  # noqa: F401  (the comparison needs it; everything else is Qt)
+        except Exception:
+            QMessageBox.information(
+                self,
+                "numpy needed",
+                "Finding similar pictures needs the optional package numpy, which is not "
+                "installed.\n\nInstall it with:\n\n    pip install -r requirements-images.txt\n\n"
+                "(run it with the same Python environment that starts this app).",
+            )
+            return
+        roots = [self._folder_list.item(i).text() for i in range(self._folder_list.count())]
+        if not roots:
+            return
+        for folder in roots:
+            if not os.path.isdir(folder):
+                QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
+                return
+        import images
+
+        self._images_roots = roots
+        self._images_done = False
+        self._set_scanning_ui(True)
+        self._progress.setMaximum(0)
+        self._status_label.setText("Looking for similar pictures... scanning folders")
+        cache_path = os.path.join(os.path.dirname(self._log_path), "images-cache.sqlite")
+        max_bits = images.SENSITIVITY[self._images_sens.currentText()]
+        self._images_thread = QThread(self)
+        self._images_worker = ImageWorker(
+            roots, max_bits, cache_path, self._skip_hidden.isChecked(),
+            self._protect_projects.isChecked(),
+        )
+        self._images_worker.moveToThread(self._images_thread)
+        self._images_thread.started.connect(self._images_worker.run)
+        self._images_worker.progress.connect(self._on_music_progress)
+        self._images_worker.finished.connect(self._on_images_finished)
+        self._images_worker.failed.connect(self._on_images_failed)
+        self._images_thread.start()
+
+    def _cleanup_images(self) -> None:
+        self._images_done = True
+        self._set_scanning_ui(False)
+        thread = self._images_thread
+        worker = self._images_worker
+        self._images_thread = None
+        self._images_worker = None
+        if thread is not None:
+            self._retire_thread(thread, worker)
+        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
+        self._update_trash_ui()
+
+    def _on_images_failed(self, message: str) -> None:
+        self._cleanup_images()
+        QMessageBox.critical(self, "Picture search failed", message)
+
+    def _on_images_finished(self, groups: list, cancelled: bool) -> None:
+        self._cleanup_images()
+        if cancelled:
+            self._status_label.setText("Picture search cancelled")
+            return
+        if not groups:
+            self._status_label.setText("No similar pictures found")
+            QMessageBox.information(self, "Similar pictures", "No similar pictures were found.")
+            return
+        self._status_label.setText(f"{len(groups)} groups of similar pictures found")
+        dialog = ImagesDialog(groups, self)
+        if dialog.exec() == QDialog.Accepted:
+            selected = dialog.selected_paths()
+            self._run_trash_plan(
+                dialog.groups, selected, self._images_roots,
+                "Move similar pictures to Trash", "pictures",
+                "At least one copy of every picture stays. These match by how they look, "
+                "not by bytes: compare them first if you have not. ",
+                "pictures",
+            )
+
     def _highlighted_paths(self, extra=None) -> list[str]:
         """Paths of the highlighted file rows (a highlighted group row = all its files)."""
         items = list(self._tree.selectedItems())
@@ -1682,7 +1793,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(trashing)
         if trashing:
             for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn):
+                        self._damaged_btn, self._music_btn, self._images_btn):
                 btn.setEnabled(False)
         if trashing:
             self._progress.show()
@@ -1884,6 +1995,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue("keep_folders", self._keep_folders())
         self._settings.setValue("show_thumbnails", self._show_thumbs.isChecked())
         self._settings.setValue("music_sensitivity", self._music_sens.currentText())
+        self._settings.setValue("images_sensitivity", self._images_sens.currentText())
         self._settings.setValue("safe_files", sorted(self._safe_files))
         self._settings.setValue("safe_dirs", sorted(self._safe_dirs))
         self._settings.setValue("safe_whole_folders", self._safe_whole_folders.isChecked())
@@ -1935,6 +2047,9 @@ class MainWindow(QMainWindow):
         sens = self._settings.value("music_sensitivity", "Normal", type=str)
         if sens in ("Strict", "Normal", "Loose"):
             self._music_sens.setCurrentText(sens)
+        img_sens = self._settings.value("images_sensitivity", "Normal", type=str)
+        if img_sens in ("Strict", "Normal", "Loose"):
+            self._images_sens.setCurrentText(img_sens)
         self._protect_projects.setChecked(
             bool(self._settings.value("protect_projects", True, type=bool))
         )
@@ -2311,6 +2426,22 @@ def run_selftest(window: MainWindow) -> None:
         f"selection should cover only the drawn groups, got {len(window._selected_paths())}"
     )
     window._clear_selection()
+
+    # --- similar pictures dialog: nothing pre-selected, keepers never auto-ticked ---
+    ig = [{"title": "a.jpg", "score": 0.95, "keeper": 1, "files": [
+        {"path": "/fake/a/small.jpg", "name": "small.jpg", "folder": "/fake/a", "size": 10,
+         "mtime": 1.0, "width": 100, "height": 80, "bits": 4},
+        {"path": "/fake/a/big.png", "name": "big.png", "folder": "/fake/a", "size": 99,
+         "mtime": 2.0, "width": 400, "height": 320, "bits": 0}]}]
+    idlg = ImagesDialog(ig)
+    assert idlg.selected_paths() == set() and not idlg._trash_btn.isEnabled()
+    idlg._select_non_keepers()
+    assert idlg.selected_paths() == {"/fake/a/small.jpg"}, idlg.selected_paths()
+    assert idlg._trash_btn.isEnabled()
+    idlg._clear()
+    assert idlg.selected_paths() == set()
+    idlg.deleteLater()
+    assert window._images_btn is not None and window._images_sens.currentText() == "Normal"
 
     # --- trace results dialog: highlighted rows can be added even with no evidence ---
     from trace_dialog import TraceResultsDialog

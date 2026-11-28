@@ -49,11 +49,12 @@ For music, use **Find music duplicates...** and start with one folder rather tha
 - **Thumbnails** (checkbox, on by default) show a small preview next to image files, loaded in the background for the visible rows only. Double-click (or right-click, Open file) opens the file in your default app to compare copies.
 - **Find damaged copies** lists images that cannot be opened but have a readable file of the same name and a similar size (default within 5%, adjustable), with the twin's thumbnail. Nothing is pre-selected; chosen files go to the Trash (Undo works). Unreadable images also show a `?` marker in the main tree. A same-named twin is a strong hint, not proof that it is the same picture.
 - **Find music duplicates** (optional, see below) finds the same music in different files: identical audio with different tags or names, and the same tune in a different encoding (a 128 kbps MP3 and a FLAC of one track). Matches are shown as groups with format, bitrate, length, tags and album, with a suggested copy to keep (lossless first, then higher bitrate, then tagged). Nothing is pre-selected, at least one copy of every track always stays, and removed files go to the Trash (Undo works).
+- **Find similar pictures** (optional, see below) finds the same picture saved more than once: resized, re-saved or recompressed copies that a byte-for-byte check cannot see. Shown with thumbnails, the suggested copy to keep marked (most pixels, then lossless, then the bigger file). Nothing is pre-selected, at least one copy of every picture stays, and removed files go to the Trash (Undo works).
 - Scanning your whole home folder or `/` asks for confirmation first.
 
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
-`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `migrate.py`, `music.py` (the last two need the audio packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `migrate.py`, `music.py` (the last two need the audio packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
 
 ## Music duplicates (optional)
 The base app needs only `requirements.txt`. Music matching needs three more packages, all plain `pip` wheels (no system packages, no `sudo`, no separate FFmpeg install - PyAV bundles it):
@@ -75,6 +76,16 @@ This is a beta. Bug reports and ideas are welcome as GitHub issues. If you repor
 
 ## License
 MIT, see [LICENSE](LICENSE).
+
+## Similar pictures (optional)
+Needs only `numpy` (`.venv/bin/pip install -r requirements-images.txt`); decoding and thumbnails use Qt, so there is no Pillow or system package. Without numpy the app runs normally and the button explains what to install.
+
+How it works: each picture is reduced to a 128-bit "look" hash (brightness changes across a tiny 9x8 greyscale copy, horizontally and vertically) plus its average colour. Two pictures match when few hash bits differ, their shape and average colour agree, and *every* picture in a group is close to every other (no chains of look-alikes). Strict / Normal / Loose allow up to 6 / 12 / 20 differing bits of 128. Hashes are cached next to the Undo log (`images-cache.sqlite`), so repeat searches only hash new or changed files. On a real library of 8,281 photos on a spinning disk the first search took about 2.5 minutes and later ones seconds.
+
+Limits to know about:
+- It matches the same *picture*, not similar subjects. Burst shots and exposure brackets of one scene can match, so look before removing.
+- Rotated or heavily cropped copies are not matched, and near-blank pictures are skipped (their hash carries no information).
+- Matches are by look, not by bytes: compare them first (double-click opens a picture).
 
 ## Upgrading from "Duplicate File Finder"
 Early builds were called Duplicate File Finder and kept their data in `~/.local/share/gui.py/` and `~/.config/DupeFinder/`. On first start Super Duper **copies** your Undo history, music cache and settings to `~/.local/share/super-duper/` and `~/.config/SuperDuper/` (never overwriting anything already there). The old files are left in place as a backup and can be deleted once you are happy.

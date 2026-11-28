@@ -581,3 +581,50 @@ if __name__ == "__main__":
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("WORKER SELFTEST OK")
+
+
+class ImageWorker(QObject):
+    """Scans folders and finds near-duplicate pictures (see images.py)."""
+
+    progress = Signal(str, int, int)  # phase, done, total
+    finished = Signal(list, bool)     # groups, cancelled
+    failed = Signal(str)              # error message
+
+    def __init__(self, roots, max_bits, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._max_bits = max_bits
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+        self._cancel_flag = threading.Event()
+
+    def run(self):
+        try:
+            import images  # needs numpy: imported here so the app starts without it
+
+            entries, _ = scan(
+                self._roots,
+                exclude_dirs_for(self._roots, self._skip_hidden),
+                cancel_flag=self._cancel_flag,
+                skip_hidden=self._skip_hidden,
+                skip_projects=self._skip_projects,
+            )
+            last = {"t": 0.0, "phase": ""}
+
+            def on_progress(phase: str, done: int, total: int) -> None:
+                now = time.monotonic()
+                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
+                    last["t"], last["phase"] = now, phase
+                    self.progress.emit(phase, done, total)
+
+            groups = images.find_image_duplicates(
+                entries, cache_path=self._cache_path, max_bits=self._max_bits,
+                progress_cb=on_progress, cancel_flag=self._cancel_flag,
+            )
+            self.finished.emit(groups, self._cancel_flag.is_set())
+        except Exception as e:
+            self.failed.emit(str(e))
+
+    def cancel(self):
+        self._cancel_flag.set()

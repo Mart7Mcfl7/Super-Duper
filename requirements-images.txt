@@ -1,0 +1,3 @@
+# Optional: similar-picture detection (Find similar pictures...).
+# Plain pip wheel: no system packages, no sudo. Hashing uses Qt (already required).
+numpy>=1.26
