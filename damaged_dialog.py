@@ -90,6 +90,7 @@ class DamagedDialog(QDialog):
         layout.addLayout(row)
 
         self._table = QTableWidget(0, 7)
+        self._table.setTextElideMode(Qt.ElideMiddle)  # keep the end of long paths visible
         self._table.setHorizontalHeaderLabels(
             ["", "Damaged file (cannot be opened)", "Size", "Modified",
              "Readable twin", "Twin size", "Size gap"]

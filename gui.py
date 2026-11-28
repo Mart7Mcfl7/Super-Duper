@@ -72,7 +72,7 @@ import thumbs
 import tracing
 from damaged_dialog import DamagedDialog
 from images_dialog import ImagesDialog
-from music_dialog import MusicDialog
+from music_dialog import MusicDialog, distinct_folder_labels
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from worker import (
     DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
@@ -509,6 +509,9 @@ class MainWindow(QMainWindow):
         header = self._tree.header()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
+        # Long folder names differ at the END ("... (2009)" vs "... (2009) - Copy"),
+        # so cut the middle of a long path, never its tail.
+        self._tree.setTextElideMode(Qt.ElideMiddle)
         self._tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self._tree.customContextMenuRequested.connect(self._on_tree_context_menu)
         self._tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
@@ -912,14 +915,17 @@ class MainWindow(QMainWindow):
                     + ("  -  DIFFERENT NAMES (check before deleting)" if different_names else "")
                 )
                 item = QTreeWidgetItem([title, "", "", ""])
-                for f in files:
+                shown_folders = distinct_folder_labels([f["folder"] for f in files])
+                for f, folder_label in zip(files, shown_folders):
                     child = QTreeWidgetItem([
                         f["name"],
                         format_size(f["size"]),
-                        f["folder"],
+                        folder_label,
                         format_mtime(f["mtime"]),
                     ])
                     full = os.path.join(f["folder"], f["name"])
+                    for col in range(4):
+                        child.setToolTip(col, full)  # full path on hover
                     why = protection.reason(full)
                     if why:
                         # Protected: no checkbox, shown in italics, never trashable.
@@ -929,7 +935,7 @@ class MainWindow(QMainWindow):
                         font.setItalic(True)
                         for col in range(4):
                             child.setFont(col, font)
-                            child.setToolTip(col, f"Protected - cannot be trashed ({why})")
+                            child.setToolTip(col, f"{full}\nProtected - cannot be trashed ({why})")
                     else:
                         child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                         is_checked = bool(checked) and full in checked
@@ -2436,6 +2442,28 @@ def run_selftest(window: MainWindow) -> None:
         f"selection should cover only the drawn groups, got {len(window._selected_paths())}"
     )
     window._clear_selection()
+
+    # --- long paths: the tail stays visible and every row has its full path as a tooltip ---
+    assert window._tree.textElideMode() == Qt.ElideMiddle
+    lp = [{"title": "t", "size": 5, "files": [
+        {"name": "a.mp3", "size": 5, "folder": "/fake/Album (2009)", "mtime": 1000.0},
+        {"name": "a.mp3", "size": 5, "folder": "/fake/Album (2009) - Copy", "mtime": 1000.0}]}]
+    window._groups = lp
+    window._populate(lp)
+    kids = [window._tree.topLevelItem(0).child(i) for i in range(2)]
+    assert [k.toolTip(2) for k in kids] == ["/fake/Album (2009)/a.mp3", "/fake/Album (2009) - Copy/a.mp3"]
+    window._groups = []
+    window._populate([])
+
+    assert distinct_folder_labels(["/a/b/Album (2009)", "/a/b/Album (2009) - Copy"]) == [
+        ".../Album (2009)", ".../Album (2009) - Copy"]
+    assert distinct_folder_labels(["/m/X/X", "/m/X - Copy/X"]) == [".../X/X", ".../X - Copy/X"]
+    assert distinct_folder_labels(["/m/A", "/m/A/sub"])[0].startswith("...") and \
+        distinct_folder_labels(["/m/A/sub"]) == ["/m/A/sub"]
+    _long = distinct_folder_labels(["/m/Dub_-_FX_-_Live_Onda_Streets_Of_Europe/Dub_-_FX_-_Live_Onda_Streets_Of_Europe",
+                                    "/m/Dub_-_FX_-_Live_Onda_Streets_Of_Europe - Copy/Dub_-_FX_-_Live_Onda_Streets_Of_Europe"])
+    assert _long[0] != _long[1] and "Copy" in _long[1] and "Copy" not in _long[0], _long
+    assert distinct_folder_labels(["/x/a", "/y/b"]) == ["/x/a", "/y/b"], "no shared start: unchanged"
 
     # --- overlapping scan folders (a folder listed twice, or inside another) never double-list files ---
     import scanner as _scanner
