@@ -1,9 +1,34 @@
-# Duplicate File Finder
+# Super Duper - a safety-first duplicate file finder
 
-Finds duplicate files and moves the extra copies to the system Trash. Nothing is ever permanently deleted.
+> **Beta (v0.1.0-beta).** It is built to be cautious, but it moves files. **Back up anything you care about first.** Files only ever go to your system Trash (never permanently deleted), and **Undo last Trash** restores the most recent run, but Undo cannot restore files you have already emptied from the Trash. Developed and tested on Linux with Python 3.14; other platforms are untested.
 
-    python -m venv .venv && .venv/bin/pip install -r requirements.txt
+Finds duplicate files and moves the extra copies to the system Trash. It also finds the *same music* in different files, even when the tags or the encoding differ.
+
+## Highlights
+- **Verified by content**: Trash is only offered after a full-file BLAKE3 check.
+- **Cautious by design**: nothing is pre-selected, one copy of every group always stays, and files are re-checked right before each move.
+- **Evidence-based protection**: it traces what uses a file (open programs, symlinks, packages, git, mentions in text files) instead of relying on blocklists.
+- **Music duplicates**: finds retagged copies exactly, and the same tune in another format or bitrate by its sound.
+- **Damaged-copy review**: finds images that will not open but have a readable twin.
+- **Needs only `pip`**: no `sudo`, no system packages, no separate FFmpeg.
+
+## Install
+Requires Python 3 and a desktop session (the GUI uses PySide6).
+
+    git clone https://github.com/Mart7Mcfl7/Super-Duper.git
+    cd Super-Duper
+    python -m venv .venv
+    .venv/bin/pip install -r requirements.txt
+    .venv/bin/pip install -r requirements-audio.txt    # optional: music duplicates
     ./run.sh
+
+## Quick start
+1. **Add Folder...** (try a small one first), then **Scan**.
+2. **Verify by content**. Trash is unavailable until this finishes.
+3. Mark the copies to remove with **Select...** (nothing is pre-selected; **Add Keep Folder...** protects the copies you want to keep). Double-click a file to open it and compare.
+4. **Move selected to Trash...**, read the confirmation, and use **Undo last Trash** if you change your mind.
+
+For music, use **Find music duplicates...** and start with one folder rather than your whole library.
 
 ## Safety rules
 - Trash is only available after **Verify by content** (BLAKE3 full-file hash).
@@ -40,3 +65,9 @@ Limits to know about:
 - A long DJ mix will not match its first track: lengths must agree.
 - Sound matches are by ear, not by bytes: listen (double-click plays a file) before removing.
 - The first search fingerprints every track: about 50-100 ms per track per core, spread over several processes (roughly 10 minutes for 19,000 tracks on a typical desktop, longer on a slow disk). Results are cached in an SQLite file next to the undo log, keyed by path, size and modified time, so later searches only process new or changed files. The cache can be deleted at any time.
+
+## Feedback
+This is a beta. Bug reports and ideas are welcome as GitHub issues. If you report a wrong match, say which Strict / Normal / Loose setting you used and what the two files are.
+
+## License
+MIT, see [LICENSE](LICENSE).
