@@ -1,0 +1,6 @@
+# Optional: music duplicate detection (Find music duplicates...).
+# All are plain pip wheels: no system packages, no sudo.
+# PyAV bundles FFmpeg, so no separate ffmpeg install is needed.
+av>=14
+numpy>=1.26
+mutagen>=1.47
