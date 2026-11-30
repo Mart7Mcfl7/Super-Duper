@@ -18,6 +18,7 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 ## Screenshots
 ![Duplicate pictures with thumbnails](Screenshots/Duplicate%20picture%20finder.png)
 ![Duplicate music review](Screenshots/Duplicate%20music.jpg)
+![Preview panel with the built-in video player](Screenshots/Preview%20panel%20and%20player.png)
 
 ## Install
 Requires Python 3 and a desktop session (the GUI uses PySide6).
