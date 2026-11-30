@@ -2,13 +2,16 @@
 
 > **Beta (v0.1.0-beta).** It is built to be cautious, but it moves files. **Back up anything you care about first.** Files only ever go to your system Trash (never permanently deleted), and **Undo last Trash** restores the most recent run, but Undo cannot restore files you have already emptied from the Trash. Developed and tested on Linux with Python 3.14; other platforms are untested.
 
-Finds duplicate files and moves the extra copies to the system Trash. It also finds the *same music* in different files, even when the tags or the encoding differ.
+Finds duplicate files and moves the extra copies to the system Trash. It also finds the *same music*, the *same picture* and the *same video* saved more than once, even when the tags, size, encoding or quality differ, and lets you preview, play and compare the copies side by side before you decide.
 
 ## Highlights
 - **Verified by content**: Trash is only offered after a full-file BLAKE3 check.
 - **Cautious by design**: nothing is pre-selected, one copy of every group always stays, and files are re-checked right before each move.
 - **Evidence-based protection**: it traces what uses a file (open programs, symlinks, packages, git, mentions in text files) instead of relying on blocklists.
 - **Music duplicates**: finds retagged copies exactly, and the same tune in another format or bitrate by its sound.
+- **Similar pictures**: finds resized, re-saved or recompressed copies of the same picture.
+- **Similar videos**: finds re-encoded, resized, recompressed or watermarked copies of the same video by comparing a few sampled frames (whole-file copies, not clips cut from a longer video).
+- **Preview, play and compare**: a built-in preview panel and audio/video player, and a side-by-side compare view that highlights what differs between copies, so you judge by eye and ear. Nothing is chosen for you.
 - **Damaged-copy review**: finds images that will not open but have a readable twin.
 - **Needs only `pip`**: no `sudo`, no system packages, no separate FFmpeg.
 
@@ -42,7 +45,7 @@ On Debian/Ubuntu the venv module can be a separate package (`sudo apt install py
 3. Mark the copies to remove with **Select...** (nothing is pre-selected; **Add Keep Folder...** protects the copies you want to keep). Double-click a file to open it and compare.
 4. **Move selected to Trash...**, read the confirmation, and use **Undo last Trash** if you change your mind.
 
-For music, use **Find music duplicates...** and start with one folder rather than your whole library.
+For music, pictures and videos, use **Find music duplicates...**, **Find similar pictures...** or **Find similar videos...** and start with one folder rather than your whole library. Select a file to see it (and play it) in the preview panel on the right; right-click a group and choose **Compare this group side by side...** to look at the copies together.
 
 ## Safety rules
 - Trash is only available after **Verify by content** (BLAKE3 full-file hash).
