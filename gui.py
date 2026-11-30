@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QSplitter,
     QStatusBar,
     QTreeWidget,
     QTreeWidgetItem,
@@ -73,6 +74,7 @@ import tracing
 from damaged_dialog import DamagedDialog
 from images_dialog import ImagesDialog
 from music_dialog import MusicDialog
+from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from worker import (
     DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
@@ -361,6 +363,22 @@ class MainWindow(QMainWindow):
         )
         self._show_thumbs.toggled.connect(lambda _c: self._on_thumbs_toggled())
         options_layout.addWidget(self._show_thumbs)
+        self._show_preview = QCheckBox("Preview panel")
+        self._show_preview.setChecked(True)
+        self._show_preview.setToolTip(
+            "Show a larger picture and the details (type, size, dates, location) of "
+            "the file selected in the list, on the right."
+        )
+        self._show_preview.toggled.connect(self._on_preview_toggled)
+        options_layout.addWidget(self._show_preview)
+        self._autoplay = QCheckBox("Autoplay")
+        self._autoplay.setChecked(True)
+        self._autoplay.setToolTip(
+            "Start playing music and video as soon as you select the file. "
+            "Off = it waits for you to press play."
+        )
+        self._autoplay.toggled.connect(lambda c: setattr(self._preview, "autoplay", c))
+        options_layout.addWidget(self._autoplay)
         layout.addWidget(options)
 
         # 3. Action row: Scan / Cancel / status text.
@@ -528,7 +546,16 @@ class MainWindow(QMainWindow):
         self._tree.itemChanged.connect(self._on_tree_item_changed)
         self._tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         self._tree.itemSelectionChanged.connect(self._refresh_trace_buttons)
-        layout.addWidget(self._tree, stretch=1)
+        self._preview = PreviewPanel()
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.addWidget(self._tree)
+        self._splitter.addWidget(self._preview)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 0)
+        self._splitter.setSizes([780, 320])
+        self._tree.currentItemChanged.connect(self._on_current_item_changed)
+        layout.addWidget(self._splitter, stretch=1)
         self._tree.verticalScrollBar().valueChanged.connect(lambda _v: self._schedule_thumbnails())
         self._tree.expanded.connect(lambda _i: self._schedule_thumbnails())
         self._tree.collapsed.connect(lambda _i: self._schedule_thumbnails())
@@ -842,6 +869,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Save settings, cancel any running scan or verification and wait for the threads."""
+        self._preview.release_media()
         self._save_settings()
         self._thumb_pool.clear()
         self._thumb_pool.waitForDone(3000)
@@ -905,6 +933,7 @@ class MainWindow(QMainWindow):
             # rows); collapsing first makes a rebuild ~10x faster.
             self._tree.collapseAll()
             self._tree.clear()
+            self._preview.clear()  # signals are blocked, so the old row's preview would linger
             total_files = 0
             wasted = 0
             items: list[QTreeWidgetItem] = []
@@ -1284,6 +1313,7 @@ class MainWindow(QMainWindow):
         Applies the usual protections (keep folders, safe list, at least one
         file of every group stays), asks once, logs for Undo and reports.
         """
+        self._preview.release_media()  # never trash a file the player still holds open
         protection = self._build_protection(roots)
         plan, problems = cleanup.plan_trash(groups, selected, protection=protection)
         if problems:
@@ -1597,6 +1627,27 @@ class MainWindow(QMainWindow):
                 f"{len(selected)} files selected ({format_size(self._selected_size())})"
             )
 
+    def _on_preview_toggled(self, shown: bool) -> None:
+        self._preview.setVisible(shown)
+        self._autoplay.setEnabled(shown)
+        if shown:
+            self._on_current_item_changed(self._tree.currentItem())
+        else:
+            self._preview.clear()  # a hidden panel must not keep playing
+
+    def _on_current_item_changed(self, current, _previous=None) -> None:
+        """Show the newly selected file row in the preview panel."""
+        if not self._show_preview.isChecked():
+            return  # hidden: do no work and never start playback
+        if current is None or current.parent() is None:  # nothing, or a group title row
+            self._preview.clear()
+            return
+        folder = current.data(0, Qt.UserRole)
+        if folder and current.text(0):
+            self._preview.show_file(os.path.join(folder, current.text(0)))
+        else:
+            self._preview.clear()
+
     def _on_tree_item_changed(self, item, column=None) -> None:
         """Update the Trash button and the status label on selection changes."""
         if item is None or item.parent() is None:
@@ -1711,6 +1762,7 @@ class MainWindow(QMainWindow):
         # S1 enforced here too: never trash from unverified results or while busy.
         if not self._verified or self._is_busy():
             return
+        self._preview.release_media()  # a playing file must not be held open while it is trashed
         self._trash_done = False
         self._set_trashing_ui(True)
         total = len(plan)
@@ -2022,6 +2074,9 @@ class MainWindow(QMainWindow):
         self._settings.setValue("folders", folders)
         self._settings.setValue("keep_folders", self._keep_folders())
         self._settings.setValue("show_thumbnails", self._show_thumbs.isChecked())
+        self._settings.setValue("show_preview", self._show_preview.isChecked())
+        self._settings.setValue("autoplay", self._autoplay.isChecked())
+        self._settings.setValue("splitter", self._splitter.saveState())
         self._settings.setValue("music_sensitivity", self._music_sens.currentText())
         self._settings.setValue("images_sensitivity", self._images_sens.currentText())
         self._settings.setValue("safe_files", sorted(self._safe_files))
@@ -2078,6 +2133,16 @@ class MainWindow(QMainWindow):
         self._show_thumbs.setChecked(
             bool(self._settings.value("show_thumbnails", True, type=bool))
         )
+        self._show_preview.setChecked(
+            bool(self._settings.value("show_preview", True, type=bool))
+        )
+        self._autoplay.setChecked(bool(self._settings.value("autoplay", True, type=bool)))
+        split = self._settings.value("splitter", None)
+        if split:
+            try:
+                self._splitter.restoreState(split)
+            except Exception:
+                pass  # a bad saved layout must never stop the app starting
         sens = self._settings.value("music_sensitivity", "Normal", type=str)
         if sens in ("Strict", "Normal", "Loose"):
             self._music_sens.setCurrentText(sens)
@@ -2154,6 +2219,19 @@ def run_selftest(window: MainWindow) -> None:
             assert child.checkState(0) == Qt.Unchecked, (
                 "child checkbox should start unchecked (S2)"
             )
+
+    # Preview panel: a file row fills it in, a group title row empties it.
+    first_group = window._tree.topLevelItem(0)
+    window._tree.setCurrentItem(first_group.child(0))
+    shown = os.path.join(first_group.child(0).data(0, Qt.UserRole), first_group.child(0).text(0))
+    assert window._preview._path == shown, "preview did not follow the selected row"
+    assert window._preview._fields["Size"].text().endswith("bytes)") or \
+        window._preview._fields["Size"].text().endswith("bytes"), "preview shows no size"
+    assert window._preview._fields["Extension"].text(), "preview shows no extension"
+    window._tree.setCurrentItem(first_group)
+    assert window._preview._path == "", "preview should empty on a group title row"
+    assert window._preview._controls.isHidden(), "player controls must hide for non-media rows"
+    assert not window._preview._controls.is_playing(), "nothing may play after selection moves"
 
     assert "3 candidate groups" in window._status_bar.currentMessage(), (
         "status bar missing '3 candidate groups'"
@@ -2593,6 +2671,8 @@ def _install_crash_handler() -> None:
 
 def main() -> int:
     """Entry point. Runs selftest or the normal window."""
+    # FFmpeg (inside Qt Multimedia) prints a long description of every file it opens.
+    os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false")
     app = QApplication.instance() or QApplication(sys.argv)
     # Name the app explicitly: the data folder is ~/.local/share/super-duper/.
     # (Before the rename it was left unset and fell back to "gui.py".)
