@@ -32,6 +32,7 @@ Optional extras, installed the same way (the app tells you if a button needs one
 
     .venv/bin/pip install -r requirements-audio.txt     # music duplicates (av, numpy, mutagen)
     .venv/bin/pip install -r requirements-images.txt    # similar pictures (numpy)
+    .venv/bin/pip install -r requirements-video.txt     # similar videos (av + numpy)
 
 On Debian/Ubuntu the venv module can be a separate package (`sudo apt install python3-venv`).
 
@@ -59,11 +60,24 @@ For music, use **Find music duplicates...** and start with one folder rather tha
 - **Find damaged copies** lists images that cannot be opened but have a readable file of the same name and a similar size (default within 5%, adjustable), with the twin's thumbnail. Nothing is pre-selected; chosen files go to the Trash (Undo works). Unreadable images also show a `?` marker in the main tree. A same-named twin is a strong hint, not proof that it is the same picture.
 - **Find music duplicates** (optional, see below) finds the same music in different files: identical audio with different tags or names, and the same tune in a different encoding (a 128 kbps MP3 and a FLAC of one track). Matches are shown as groups with format, bitrate, length, tags and album, with a suggested copy to keep (lossless first, then higher bitrate, then tagged). Nothing is pre-selected, at least one copy of every track always stays, and removed files go to the Trash (Undo works).
 - **Find similar pictures** (optional, see below) finds the same picture saved more than once: resized, re-saved or recompressed copies that a byte-for-byte check cannot see. Shown with thumbnails, the suggested copy to keep marked (most pixels, then lossless, then the bigger file). Nothing is pre-selected, at least one copy of every picture stays, and removed files go to the Trash (Undo works).
+- **Find similar videos** (optional, see below) finds the same video saved more than once: re-encoded, resized, recompressed or watermarked copies. Groups show length, resolution and size with the suggested copy to keep (most pixels, then the bigger file); nothing is pre-selected and removed files go to the Trash (Undo works). Whole-file copies only: a clip cut out of a longer video is not found.
+- **Preview panel** (checkbox, on by default) on the right of the list: a large picture or type icon plus type, extension, exact size, dimensions, dates and folder of the selected file, and a built-in **audio/video player** (Qt Multimedia, nothing extra to install) with play/pause, seek and volume. **Autoplay** (checkbox, on by default) starts music and video as soon as you select the file. Playback stops when the selection moves and before any Trash, so a playing file is never held open.
+- **Compare side by side** (right-click rows or a group in the list, or the button in the music, picture and video review windows): up to four copies next to each other, each with its own preview/player; facts that differ between the copies (size, resolution, bitrate, ...) are highlighted in orange. By default starting one copy pauses the others; "Play all" starts them together. Read-only: it never changes a file.
 - Scanning your whole home folder or `/` asks for confirmation first.
 
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
-`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `migrate.py`, `music.py` (the last two need the audio packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+
+## Similar videos (optional)
+Needs `av` (PyAV, which bundles FFmpeg) and `numpy`: `.venv/bin/pip install -r requirements-video.txt`. Without them the app runs normally and the button explains what to install.
+
+How it works: 8 frames are sampled at fixed fractions of each video's length (only those frames are decoded, never the whole file), turned upright, and each reduced to a 64-bit "look" hash. Two videos match when their lengths and shapes agree, enough sampled frames have detail, and the frames differ by few bits on average. Strict / Normal / Loose allow a mean of 6 / 10 / 14 differing bits of 64; in tests resized, recompressed and watermarked copies score about 3-8 and unrelated videos 28 or more. Every video in a group is close to every other. Fingerprints are cached next to the Undo log (`videos-cache.sqlite`), so repeat searches only look at new or changed files.
+
+Limits, on purpose:
+- Whole-file copies only. Copies are compared position by position, so a copy with a different start (trimmed, extra intro) or a very different length is not matched, and neither is a mirrored or heavily cropped one.
+- Near-black or featureless videos are skipped (their frames carry no information).
+- Matches are by look, not by bytes: compare them first (select a group and press "Compare side by side...", or double-click).
 
 ## Music duplicates (optional)
 The base app needs only `requirements.txt`. Music matching needs three more packages, all plain `pip` wheels (no system packages, no `sudo`, no separate FFmpeg install - PyAV bundles it):

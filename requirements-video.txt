@@ -1,0 +1,5 @@
+# Optional: similar-video detection (Find similar videos...).
+# Plain pip wheels: no system packages, no sudo. PyAV bundles FFmpeg, so no
+# separate ffmpeg install is needed.
+av>=14
+numpy>=1.26

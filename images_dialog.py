@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 import images
+from compare_dialog import compare_paths, paths_from_selection
 from music_dialog import _fmt_size
 
 INTRO = (
@@ -51,10 +52,14 @@ class ImagesDialog(QDialog):
         self._count = QLabel(f"{len(self.groups)} groups")
         row.addWidget(self._count)
         row.addStretch()
+        compare = QPushButton("Compare side by side...")
+        compare.setToolTip("Look at the highlighted files, or every file of a highlighted group, large and side by side")
+        compare.clicked.connect(self._compare_selected)
         pick = QPushButton("Select all but the suggested keepers")
         pick.clicked.connect(self._select_non_keepers)
         clear = QPushButton("Clear selection")
         clear.clicked.connect(self._clear)
+        row.addWidget(compare)
         row.addWidget(pick)
         row.addWidget(clear)
         layout.addLayout(row)
@@ -67,6 +72,7 @@ class ImagesDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.Interactive)
         header.setSectionResizeMode(4, QHeaderView.Stretch)
         self._tree.setColumnWidth(0, 360)
+        self._tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         self._tree.itemChanged.connect(lambda *_: self._update_buttons())
         self._tree.itemDoubleClicked.connect(self._on_double_click)
         layout.addWidget(self._tree, stretch=1)
@@ -164,6 +170,9 @@ class ImagesDialog(QDialog):
         n = len(self.selected_paths())
         self._trash_btn.setEnabled(n > 0)
         self._trash_btn.setText(f"Move selected to Trash ({n})..." if n else "Move selected to Trash...")
+
+    def _compare_selected(self) -> None:
+        compare_paths(self, paths_from_selection(self._tree, Qt.UserRole))
 
     def _on_double_click(self, item, column) -> None:
         path = item.data(0, Qt.UserRole)

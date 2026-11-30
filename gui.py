@@ -72,12 +72,15 @@ import export
 import thumbs
 import tracing
 from damaged_dialog import DamagedDialog
+from compare_dialog import compare_paths
 from images_dialog import ImagesDialog
 from music_dialog import MusicDialog
 from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
+from videos_dialog import VideosDialog
 from worker import (
     DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
+    VideoWorker,
 )
 
 WINDOW_TITLE = "Super Duper"
@@ -247,6 +250,10 @@ class MainWindow(QMainWindow):
         self._images_worker: ImageWorker | None = None
         self._images_done = False
         self._images_roots: list[str] = []
+        self._videos_thread: QThread | None = None
+        self._videos_worker: VideoWorker | None = None
+        self._videos_done = False
+        self._videos_roots: list[str] = []
         self._music_done = False
         self._music_roots: list[str] = []
         self._safe_files: set[str] = set()
@@ -501,6 +508,25 @@ class MainWindow(QMainWindow):
             "or resized copies). Normal = also small edits. Loose = more edits; "
             "expect some false matches."
         )
+        self._videos_btn = QPushButton("Find similar videos...")
+        self._videos_btn.setToolTip(
+            "Find the same video saved more than once: re-encoded, resized, recompressed or "
+            "watermarked copies that a byte-for-byte check cannot see. A few frames of each "
+            "video are compared, so it is quick; matches are by look, so you review them "
+            "(and can play them side by side). Whole-file copies only, not clips cut from a "
+            "longer video. Needs av and numpy (pip install -r requirements-video.txt). "
+            "Results are cached."
+        )
+        self._videos_btn.setEnabled(False)
+        self._videos_btn.clicked.connect(self._on_find_videos)
+        self._videos_sens = QComboBox()
+        self._videos_sens.addItems(["Strict", "Normal", "Loose"])
+        self._videos_sens.setCurrentText("Normal")
+        self._videos_sens.setToolTip(
+            "How alike two videos must look. Strict = nearly identical (same quality). "
+            "Normal = re-encoded, resized, watermarked copies. Loose = heavier edits; "
+            "expect some false matches."
+        )
         self._safe_whole_folders = QCheckBox("Safe-list whole folders for 'possibly used' files")
         self._safe_whole_folders.setChecked(True)
         self._safe_whole_folders.setToolTip(
@@ -518,6 +544,8 @@ class MainWindow(QMainWindow):
         trace_layout.addWidget(self._music_sens)
         trace_layout.addWidget(self._images_btn)
         trace_layout.addWidget(self._images_sens)
+        trace_layout.addWidget(self._videos_btn)
+        trace_layout.addWidget(self._videos_sens)
         trace_layout.addWidget(self._safe_whole_folders)
         trace_layout.addStretch()
         layout.addWidget(trace_row)
@@ -707,6 +735,8 @@ class MainWindow(QMainWindow):
             self._music_worker.cancel()
         if self._images_worker is not None:
             self._images_worker.cancel()
+        if self._videos_worker is not None:
+            self._videos_worker.cancel()
 
     def _on_progress(self, files_found: int, current_dir: str) -> None:
         """Update the status label from the worker's progress signal."""
@@ -858,7 +888,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(scanning)
         if scanning:
             for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn, self._images_btn):
+                        self._damaged_btn, self._music_btn, self._images_btn, self._videos_btn):
                 btn.setEnabled(False)
         if scanning:
             self._progress.show()
@@ -881,6 +911,7 @@ class MainWindow(QMainWindow):
             ("_damaged_thread", "_damaged_worker"),
             ("_music_thread", "_music_worker"),
             ("_images_thread", "_images_worker"),
+            ("_videos_thread", "_videos_worker"),
         ):
             thread = getattr(self, thread_attr)
             worker = getattr(self, worker_attr)
@@ -1030,6 +1061,7 @@ class MainWindow(QMainWindow):
             or self._damaged_thread is not None
             or self._music_thread is not None
             or self._images_thread is not None
+            or self._videos_thread is not None
         )
 
     def _selected_paths(self) -> set:
@@ -1077,6 +1109,7 @@ class MainWindow(QMainWindow):
         self._damaged_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._music_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._images_btn.setEnabled(idle and self._folder_list.count() > 0)
+        self._videos_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._safe_list_btn.setText(
             f"Safe list ({len(self._safe_files) + len(self._safe_dirs)})..."
         )
@@ -1530,6 +1563,94 @@ class MainWindow(QMainWindow):
                 "pictures",
             )
 
+    # --- similar videos ---
+
+    def _on_find_videos(self) -> None:
+        """Search the scan folders for the same video saved more than once."""
+        if self._is_busy():
+            return
+        try:
+            import av  # noqa: F401  (frame sampling needs PyAV and numpy; everything else is Qt)
+            import numpy  # noqa: F401
+        except Exception:
+            QMessageBox.information(
+                self,
+                "av and numpy needed",
+                "Finding similar videos needs the optional packages av (PyAV, which bundles "
+                "FFmpeg) and numpy, which are not installed.\n\nInstall them with:\n\n"
+                "    pip install -r requirements-video.txt\n\n"
+                "(run it with the same Python environment that starts this app).",
+            )
+            return
+        roots = [self._folder_list.item(i).text() for i in range(self._folder_list.count())]
+        if not roots:
+            return
+        for folder in roots:
+            if not os.path.isdir(folder):
+                QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
+                return
+        import videos
+
+        self._videos_roots = roots
+        self._videos_done = False
+        self._set_scanning_ui(True)
+        self._progress.setMaximum(0)
+        self._status_label.setText("Looking for similar videos... scanning folders")
+        cache_path = os.path.join(os.path.dirname(self._log_path), "videos-cache.sqlite")
+        max_bits = videos.SENSITIVITY[self._videos_sens.currentText()]
+        self._videos_thread = QThread(self)
+        self._videos_worker = VideoWorker(
+            roots, max_bits, cache_path, self._skip_hidden.isChecked(),
+            self._protect_projects.isChecked(),
+        )
+        self._videos_worker.moveToThread(self._videos_thread)
+        self._videos_thread.started.connect(self._videos_worker.run)
+        self._videos_worker.progress.connect(self._on_music_progress)
+        self._videos_worker.finished.connect(self._on_videos_finished)
+        self._videos_worker.failed.connect(self._on_videos_failed)
+        self._videos_thread.start()
+
+    def _cleanup_videos(self) -> None:
+        self._videos_done = True
+        self._set_scanning_ui(False)
+        thread = self._videos_thread
+        worker = self._videos_worker
+        self._videos_thread = None
+        self._videos_worker = None
+        if thread is not None:
+            self._retire_thread(thread, worker)
+        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
+        self._update_trash_ui()
+
+    def _on_videos_failed(self, message: str) -> None:
+        self._cleanup_videos()
+        QMessageBox.critical(self, "Video search failed", message)
+
+    def _on_videos_finished(self, groups: list, cancelled: bool) -> None:
+        self._cleanup_videos()
+        if cancelled:
+            self._status_label.setText("Video search cancelled")
+            return
+        if not groups:
+            self._status_label.setText("No similar videos found")
+            QMessageBox.information(self, "Similar videos", "No similar videos were found.")
+            return
+        self._status_label.setText(f"{len(groups)} groups of similar videos found")
+        dialog = VideosDialog(groups, self)
+        if dialog.exec() == QDialog.Accepted:
+            selected = dialog.selected_paths()
+            self._run_trash_plan(
+                dialog.groups, selected, self._videos_roots,
+                "Move similar videos to Trash", "videos",
+                "At least one copy of every video stays. These match by how they look, "
+                "not by bytes: compare them first if you have not. ",
+                "videos",
+            )
+
+    def _compare_highlighted(self, extra=None) -> None:
+        """Open the side-by-side compare view for the highlighted rows (or a group)."""
+        compare_paths(self, self._highlighted_paths(extra))
+
     def _highlighted_paths(self, extra=None) -> list[str]:
         """Paths of the highlighted file rows (a highlighted group row = all its files)."""
         items = list(self._tree.selectedItems())
@@ -1872,7 +1993,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(trashing)
         if trashing:
             for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn, self._images_btn):
+                        self._damaged_btn, self._music_btn, self._images_btn, self._videos_btn):
                 btn.setEnabled(False)
         if trashing:
             self._progress.show()
@@ -1891,6 +2012,9 @@ class MainWindow(QMainWindow):
         if item.parent() is None:
             # Group row: offer selection actions.
             menu = self._make_select_menu()
+            menu.addSeparator()
+            menu.addAction("Compare this group side by side...").triggered.connect(
+                lambda: self._compare_highlighted(item))
             menu.exec(self._tree.viewport().mapToGlobal(pos))
             return
         menu = QMenu(self)
@@ -1899,6 +2023,7 @@ class MainWindow(QMainWindow):
         copy_path_action = menu.addAction("Copy full path")
         trace_action = menu.addAction("Trace usage of this file")
         safe_action = menu.addAction("Add to safe list")
+        compare_action = menu.addAction("Compare highlighted files side by side...")
         chosen = menu.exec(self._tree.viewport().mapToGlobal(pos))
         if chosen == open_file_action:
             self._open_file(item)
@@ -1908,6 +2033,8 @@ class MainWindow(QMainWindow):
             self._copy_full_path(item)
         elif chosen == safe_action:
             self._on_add_highlighted_to_safe(item)
+        elif chosen == compare_action:
+            self._compare_highlighted(item)
         elif chosen == trace_action:
             self._start_trace(
                 [os.path.join(item.data(0, Qt.UserRole), item.text(0))], safe_delete=False
@@ -2079,6 +2206,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue("splitter", self._splitter.saveState())
         self._settings.setValue("music_sensitivity", self._music_sens.currentText())
         self._settings.setValue("images_sensitivity", self._images_sens.currentText())
+        self._settings.setValue("videos_sensitivity", self._videos_sens.currentText())
         self._settings.setValue("safe_files", sorted(self._safe_files))
         self._settings.setValue("safe_dirs", sorted(self._safe_dirs))
         self._settings.setValue("safe_whole_folders", self._safe_whole_folders.isChecked())
@@ -2146,6 +2274,9 @@ class MainWindow(QMainWindow):
         sens = self._settings.value("music_sensitivity", "Normal", type=str)
         if sens in ("Strict", "Normal", "Loose"):
             self._music_sens.setCurrentText(sens)
+        vid_sens = self._settings.value("videos_sensitivity", "Normal", type=str)
+        if vid_sens in ("Strict", "Normal", "Loose"):
+            self._videos_sens.setCurrentText(vid_sens)
         img_sens = self._settings.value("images_sensitivity", "Normal", type=str)
         if img_sens in ("Strict", "Normal", "Loose"):
             self._images_sens.setCurrentText(img_sens)
@@ -2594,6 +2725,25 @@ def run_selftest(window: MainWindow) -> None:
     assert idlg.selected_paths() == set()
     idlg.deleteLater()
     assert window._images_btn is not None and window._images_sens.currentText() == "Normal"
+    assert window._videos_btn is not None and window._videos_sens.currentText() == "Normal"
+    # Compare view: opens with one pane per file (max 4), starts nothing playing, closes cleanly.
+    from compare_dialog import CompareDialog
+    pair = sorted(os.path.join(r, n) for r, _d, names in os.walk(testdata) for n in names)[:2]
+    cmp_dialog = CompareDialog(pair, window)
+    assert len(cmp_dialog.panes) == 2, "compare view needs one pane per file"
+    assert not any(p.controls().is_playing() for p in cmp_dialog.panes), "compare must not autoplay"
+    cmp_dialog.close()
+    # Similar-videos review window builds from a group and lists the star on the keeper.
+    from videos_dialog import VideosDialog
+    vfiles = [{"path": f"/x/{n}", "name": n, "folder": "/x", "size": sz, "mtime": 0.0,
+               "width": 640, "height": 360, "duration": 12.0, "bits": b}
+              for n, sz, b in (("a.mp4", 900, 0.0), ("a copy.mp4", 400, 4.5))]
+    vdialog = VideosDialog([{"title": "a.mp4", "files": vfiles, "keeper": 0, "score": 0.93}], window)
+    assert vdialog._tree.topLevelItemCount() == 1 and vdialog._tree.topLevelItem(0).childCount() == 2
+    assert not vdialog.selected_paths(), "nothing may be pre-selected"
+    vdialog._select_non_keepers()
+    assert vdialog.selected_paths() == {"/x/a copy.mp4"}, "keeper must stay unselected"
+    vdialog.close()
 
     # --- trace results dialog: highlighted rows can be added even with no evidence ---
     from trace_dialog import TraceResultsDialog

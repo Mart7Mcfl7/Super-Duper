@@ -15,7 +15,7 @@ from PySide6.QtCore import (
     QFileInfo, QMimeDatabase, QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, Signal,
 )
 from PySide6.QtGui import QImage, QImageReader, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaFormat, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QFileIconProvider, QFormLayout, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -27,6 +27,9 @@ import thumbs
 PREVIEW_SIZE = 640          # longest side of the decoded preview, in pixels
 MIN_PANEL_WIDTH = 220
 EMPTY_TEXT = "Select a file to see its preview"
+FIELD_NAMES = ("Type", "Extension", "Size", "Dimensions", "Duration", "Video", "Audio",
+               "Modified", "Created", "Folder")
+MEDIA_FIELDS = ("Duration", "Video", "Audio")
 # Types the system labels neither audio/* nor video/* that Qt can still play.
 PLAYABLE_EXTRA = {"application/ogg", "application/vnd.rn-realmedia", "application/mxf"}
 
@@ -134,6 +137,8 @@ class MediaControls(QWidget):
 
     error = Signal(str)
     video_changed = Signal(bool)  # the loaded file does / does not have a picture
+    started = Signal()            # playback began (the user pressed play, or autoplay)
+    info_changed = Signal()       # duration / stream details became known
 
     def __init__(self, video_widget: QVideoWidget, volume: float = 0.7) -> None:
         super().__init__()
@@ -185,6 +190,8 @@ class MediaControls(QWidget):
         self._player.durationChanged.connect(self._on_duration)
         self._player.playbackStateChanged.connect(self._on_state)
         self._player.hasVideoChanged.connect(self.video_changed)
+        self._player.metaDataChanged.connect(self.info_changed)
+        self._player.durationChanged.connect(lambda _ms: self.info_changed.emit())
         self._player.errorOccurred.connect(self._on_error)
         self.setEnabled(False)
 
@@ -212,6 +219,41 @@ class MediaControls(QWidget):
     def is_playing(self) -> bool:
         return self._player.playbackState() == QMediaPlayer.PlayingState
 
+    def play(self) -> None:
+        if self.isEnabled() and not self.is_playing():
+            self._toggle()
+
+    def pause(self) -> None:
+        if self.is_playing():
+            self._player.pause()
+
+    def restart(self) -> None:
+        if self.isEnabled():
+            self._player.setPosition(0)
+            self._player.play()
+
+    def stream_details(self) -> dict:
+        """What the player knows about the loaded file: duration_ms, resolution, codecs, bitrates."""
+        md = self._player.metaData()
+        out = {"duration_ms": self._player.duration()}
+        size = md.value(QMediaMetaData.Key.Resolution)
+        if size is not None and hasattr(size, "width") and size.width() > 0:
+            out["resolution"] = (size.width(), size.height())
+        for key, name in ((QMediaMetaData.Key.VideoBitRate, "video_bps"),
+                          (QMediaMetaData.Key.AudioBitRate, "audio_bps")):
+            value = md.value(key)
+            if isinstance(value, int) and value > 0:
+                out[name] = value
+        for key, name, fn in ((QMediaMetaData.Key.VideoCodec, "video_codec", QMediaFormat.videoCodecName),
+                              (QMediaMetaData.Key.AudioCodec, "audio_codec", QMediaFormat.audioCodecName)):
+            value = md.value(key)
+            if value is not None:
+                try:
+                    out[name] = fn(value)
+                except Exception:
+                    pass
+        return out
+
     # --- internals ---
 
     def _toggle(self) -> None:
@@ -223,9 +265,10 @@ class MediaControls(QWidget):
             self._player.play()
 
     def _on_state(self, state) -> None:
-        self._button.setIcon(
-            self._pause_icon if state == QMediaPlayer.PlayingState else self._play_icon
-        )
+        playing = state == QMediaPlayer.PlayingState
+        self._button.setIcon(self._pause_icon if playing else self._play_icon)
+        if playing:
+            self.started.emit()
 
     def _on_duration(self, ms: int) -> None:
         self._seek.setRange(0, max(0, ms))
@@ -250,14 +293,22 @@ class MediaControls(QWidget):
         self.error.emit(message or "This file cannot be played")
 
 
+def format_rate(bps: int) -> str:
+    return f"{bps / 1_000_000:.1f} Mbps" if bps >= 1_000_000 else f"{bps / 1000:.0f} kbps"
+
+
 class PreviewPanel(QFrame):
     """Large picture plus file facts for the file currently selected."""
+
+    facts_changed = Signal()   # a fact (e.g. duration) became known after the file was shown
+    playback_started = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setFrameShape(QFrame.StyledPanel)
         self.setMinimumWidth(MIN_PANEL_WIDTH)
         self._path = ""
+        self._forced_rows: set = set()  # rows kept visible (as "none") so side-by-side panes line up
         self.autoplay = True  # start audio/video as soon as its row is selected
         self._mime = QMimeDatabase()
         self._icons = QFileIconProvider()
@@ -279,6 +330,8 @@ class PreviewPanel(QFrame):
         self._controls = MediaControls(self._video)
         self._controls.error.connect(self._on_play_error)
         self._controls.video_changed.connect(self._on_video_changed)
+        self._controls.info_changed.connect(self._on_info_changed)
+        self._controls.started.connect(self.playback_started)
         self._controls.hide()
         layout.addWidget(self._controls)
 
@@ -294,8 +347,7 @@ class PreviewPanel(QFrame):
         self._form.setLabelAlignment(Qt.AlignRight | Qt.AlignTop)
         self._form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self._fields: dict[str, QLabel] = {}
-        for key in ("Type", "Extension", "Size", "Dimensions", "Modified",
-                    "Created", "Folder"):
+        for key in FIELD_NAMES:
             value = QLabel()
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -306,6 +358,24 @@ class PreviewPanel(QFrame):
         self.clear()
 
     # --- public ---
+
+    def controls(self) -> "MediaControls":
+        return self._controls
+
+    def set_forced_rows(self, keys) -> None:
+        """Keep these rows visible even when empty (so panes in the compare view line up)."""
+        keys = set(keys)
+        if keys != self._forced_rows:
+            self._forced_rows = keys
+            self._apply_conditional_rows()
+
+    def fact(self, key: str) -> str:
+        return self._fields[key].text()
+
+    def mark_differences(self, keys) -> None:
+        """Highlight the facts named in `keys` (used by the compare view)."""
+        for name, label in self._fields.items():
+            label.setStyleSheet("color: #d9822b; font-weight: bold;" if name in keys else "")
 
     def release_media(self) -> None:
         """Stop playback and release the file (call before trashing or closing)."""
@@ -335,6 +405,8 @@ class PreviewPanel(QFrame):
         self._title.setToolTip(path)
         self._set_rows_visible(True)
 
+        for key in ("Dimensions",) + MEDIA_FIELDS:
+            self._fields[key].clear()
         ext = os.path.splitext(path)[1].lstrip(".")
         self._fields["Extension"].setText(f".{ext.lower()}" if ext else "(none)")
         mime = self._mime.mimeTypeForFile(path)
@@ -352,6 +424,7 @@ class PreviewPanel(QFrame):
             self._fields["Created"].setText("unavailable")
             self._fields["Dimensions"].setText("")
             self._picture.show_text("This file can no longer be read\n(moved, deleted or no access)")
+            self._apply_conditional_rows()
             return
         self._fields["Size"].setText(format_bytes(st.st_size))
         self._fields["Modified"].setText(_stamp(st.st_mtime))
@@ -385,6 +458,7 @@ class PreviewPanel(QFrame):
                 if is_video:
                     self._stack.setCurrentWidget(self._video)
                 self._controls.load(path, want_picture=is_video, autoplay=self.autoplay)
+        self._apply_conditional_rows()
 
     # --- internals ---
 
@@ -398,12 +472,41 @@ class PreviewPanel(QFrame):
             for label in self._fields.values():
                 label.clear()
             return
-        # Dimensions only applies to pictures.
-        is_pic = thumbs.is_image(self._path)
-        self._fields["Dimensions"].setVisible(is_pic)
-        label = self._form.labelForField(self._fields["Dimensions"])
-        if label is not None:
-            label.setVisible(is_pic)
+        self._apply_conditional_rows()
+
+    def _apply_conditional_rows(self) -> None:
+        """Dimensions/Duration/Video/Audio only show when the file has them."""
+        for key in ("Dimensions",) + MEDIA_FIELDS:
+            field = self._fields[key]
+            if self._path and key in self._forced_rows and not field.text():
+                field.setText("none")
+            show = bool(self._path) and bool(field.text())
+            field.setVisible(show)
+            label = self._form.labelForField(field)
+            if label is not None:
+                label.setVisible(show)
+
+    def _on_info_changed(self) -> None:
+        """Fill Duration / Video / Audio once the player has read the file's header."""
+        if not self._path or not self._controls.isEnabled():
+            return
+        d = self._controls.stream_details()
+        if d.get("duration_ms", 0) > 0:
+            self._fields["Duration"].setText(format_clock(d["duration_ms"]))
+        video = []
+        if "resolution" in d:
+            video.append(f"{d['resolution'][0]} x {d['resolution'][1]}")
+            self._fields["Dimensions"].setText(f"{d['resolution'][0]} x {d['resolution'][1]} pixels")
+        if d.get("video_codec"):
+            video.append(d["video_codec"])
+        if d.get("video_bps"):
+            video.append(format_rate(d["video_bps"]))
+        self._fields["Video"].setText(", ".join(video))
+        audio = [x for x in (d.get("audio_codec"),
+                             format_rate(d["audio_bps"]) if d.get("audio_bps") else None) if x]
+        self._fields["Audio"].setText(", ".join(audio))
+        self._apply_conditional_rows()
+        self.facts_changed.emit()
 
     def _type_icon(self, info: QFileInfo) -> QPixmap:
         icon = self._icons.icon(info)
