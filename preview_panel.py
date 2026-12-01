@@ -22,12 +22,13 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSlider, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
+import meshpreview
 import thumbs
 
 PREVIEW_SIZE = 640          # longest side of the decoded preview, in pixels
 MIN_PANEL_WIDTH = 220
 EMPTY_TEXT = "Select a file to see its preview"
-FIELD_NAMES = ("Type", "Extension", "Size", "Dimensions", "Duration", "Video", "Audio",
+FIELD_NAMES = ("Type", "Extension", "Size", "Dimensions", "Model", "Duration", "Video", "Audio",
                "Modified", "Created", "Folder")
 MEDIA_FIELDS = ("Duration", "Video", "Audio")
 # Types the system labels neither audio/* nor video/* that Qt can still play.
@@ -51,7 +52,7 @@ def _stamp(ts: float) -> str:
 
 
 class _Emitter(QObject):
-    done = Signal(str, QImage)  # path, image (null image = could not load)
+    done = Signal(str, QImage, str)  # path, image (null image = could not load), model facts
 
 
 class _PreviewTask(QRunnable):
@@ -64,8 +65,13 @@ class _PreviewTask(QRunnable):
 
     def run(self) -> None:
         image = QImage()
+        info = ""
         try:
-            if os.path.getsize(self._path) <= thumbs.MAX_FILE_BYTES:
+            if meshpreview.is_model(self._path):
+                drawn = meshpreview.render_file(self._path, PREVIEW_SIZE, meshpreview.PREVIEW_BUDGET)
+                if drawn is not None:
+                    image, info = drawn
+            elif os.path.getsize(self._path) <= thumbs.MAX_FILE_BYTES:
                 reader = QImageReader(self._path)
                 reader.setAutoTransform(True)  # honour EXIF rotation
                 size = reader.size()
@@ -77,7 +83,7 @@ class _PreviewTask(QRunnable):
         except Exception:
             image = QImage()
         try:
-            self._emitter.done.emit(self._path, image)
+            self._emitter.done.emit(self._path, image, info)
         except RuntimeError:
             pass  # the window closed while this ran
 
@@ -317,6 +323,7 @@ class PreviewPanel(QFrame):
         self._emitter = _Emitter(self)
         self._emitter.done.connect(self._on_image_ready)
         self._cache: dict[str, QPixmap | bool] = {}  # path -> pixmap | False (broken)
+        self._model_info: dict[str, str] = {}        # path -> "N triangles, X x Y x Z"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -405,7 +412,7 @@ class PreviewPanel(QFrame):
         self._title.setToolTip(path)
         self._set_rows_visible(True)
 
-        for key in ("Dimensions",) + MEDIA_FIELDS:
+        for key in ("Dimensions", "Model") + MEDIA_FIELDS:
             self._fields[key].clear()
         ext = os.path.splitext(path)[1].lstrip(".")
         self._fields["Extension"].setText(f".{ext.lower()}" if ext else "(none)")
@@ -448,6 +455,18 @@ class PreviewPanel(QFrame):
                 self._picture.show_text("Loading...")
                 self._pool.clear()  # drop decodes for rows we already left
                 self._pool.start(_PreviewTask(path, self._emitter))
+        elif meshpreview.is_model(path):
+            self._fields["Dimensions"].setText("")
+            cached = self._cache.get(path)
+            if cached is False:
+                self._picture.show_pixmap(self._type_icon(info))   # cannot be drawn: keep the icon
+            elif cached is not None:
+                self._picture.show_pixmap(cached)
+                self._fields["Model"].setText(self._model_info.get(path, ""))
+            else:
+                self._picture.show_text("Drawing model...")
+                self._pool.clear()
+                self._pool.start(_PreviewTask(path, self._emitter))
         else:
             self._fields["Dimensions"].setText("")
             self._picture.show_pixmap(self._type_icon(info))
@@ -476,7 +495,7 @@ class PreviewPanel(QFrame):
 
     def _apply_conditional_rows(self) -> None:
         """Dimensions/Duration/Video/Audio only show when the file has them."""
-        for key in ("Dimensions",) + MEDIA_FIELDS:
+        for key in ("Dimensions", "Model") + MEDIA_FIELDS:
             field = self._fields[key]
             if self._path and key in self._forced_rows and not field.text():
                 field.setText("none")
@@ -534,16 +553,25 @@ class PreviewPanel(QFrame):
     def _show_broken(self) -> None:
         self._picture.show_text("Cannot be opened as a picture\n(it may be damaged)")
 
-    def _on_image_ready(self, path: str, image: QImage) -> None:
+    def _on_image_ready(self, path: str, image: QImage, info: str = "") -> None:
         if image.isNull():
             self._cache[path] = False
         else:
             self._cache[path] = QPixmap.fromImage(image)
+            if info:
+                self._model_info[path] = info
         while len(self._cache) > 12:  # previews are big; keep only a few
             self._cache.pop(next(iter(self._cache)))
         if path != self._path:
             return  # the selection moved on
         if image.isNull():
-            self._show_broken()
+            if meshpreview.is_model(path):
+                self._picture.show_pixmap(self._type_icon(QFileInfo(path)))
+            else:
+                self._show_broken()
         else:
             self._picture.show_pixmap(self._cache[path])
+            if info:
+                self._fields["Model"].setText(info)
+                self._apply_conditional_rows()
+                self.facts_changed.emit()

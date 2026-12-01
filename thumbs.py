@@ -12,6 +12,8 @@ import os
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 
+import meshpreview
+
 THUMB_SIZE = 72
 # Skip absurdly large images instead of decoding them (memory / time).
 MAX_PIXELS = 120_000_000
@@ -38,6 +40,11 @@ def is_image(path: str) -> bool:
     return os.path.splitext(path)[1][1:].lower() in image_extensions()
 
 
+def has_thumbnail(path: str) -> bool:
+    """True if the app can draw a list thumbnail for this file (a picture or a 3D model)."""
+    return is_image(path) or meshpreview.is_model(path)
+
+
 class ThumbEmitter(QObject):
     """Lives in the main thread; tasks emit through it from worker threads."""
 
@@ -54,7 +61,13 @@ class ThumbTask(QRunnable):
     def run(self) -> None:
         image = QImage()
         try:
-            if os.path.getsize(self._path) <= MAX_FILE_BYTES:
+            if meshpreview.is_model(self._path):
+                # 3D print model: drawn at double size and scaled down for a smooth edge.
+                drawn = meshpreview.render_file(self._path, self._size * 2, meshpreview.THUMB_BUDGET)
+                if drawn is not None:
+                    image = drawn[0].scaled(self._size, self._size, Qt.KeepAspectRatio,
+                                            Qt.SmoothTransformation)
+            elif os.path.getsize(self._path) <= MAX_FILE_BYTES:
                 reader = QImageReader(self._path)
                 reader.setAutoTransform(True)  # honour EXIF rotation
                 size = reader.size()

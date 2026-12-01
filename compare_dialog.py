@@ -16,7 +16,8 @@ from preview_panel import PreviewPanel
 
 MAX_PANES = 4
 # Facts worth highlighting when copies differ (the folder always differs, so it is left out).
-COMPARE_FACTS = ("Type", "Extension", "Size", "Dimensions", "Duration", "Video", "Audio", "Modified")
+COMPARE_FACTS = ("Type", "Extension", "Size", "Dimensions", "Model", "Duration", "Video", "Audio",
+                 "Modified")
 
 INTRO = (
     "Orange facts differ between the copies. Press play on each (or 'Play all') to "
@@ -88,7 +89,7 @@ class CompareDialog(QDialog):
 
     def _update_differences(self) -> None:
         # A row that exists in one pane exists in all of them, so the panes line up.
-        present = {key for key in ("Dimensions", "Duration", "Video", "Audio")
+        present = {key for key in ("Dimensions", "Model", "Duration", "Video", "Audio")
                    if any(p.fact(key) not in ("", "none") for p in self.panes)}
         for pane in self.panes:
             pane.set_forced_rows(present)

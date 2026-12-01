@@ -2050,12 +2050,14 @@ class MainWindow(QMainWindow):
 
     def _attach_thumbnail(self, item, path: str) -> None:
         """Give an image row its cached thumbnail, or a placeholder to be filled in."""
-        if not self._show_thumbs.isChecked() or not thumbs.is_image(path):
+        if not self._show_thumbs.isChecked() or not thumbs.has_thumbnail(path):
             return
         cached = self._thumb_cache.get(path)
         self._thumb_items.setdefault(path, []).append(item)
         if cached is False:
-            self._mark_broken(item)  # could not be decoded
+            if thumbs.is_image(path):
+                self._mark_broken(item)  # could not be decoded
+            # a 3D model that cannot be drawn just keeps its plain row
         else:
             item.setIcon(0, QIcon(cached if cached is not None else self._thumb_placeholder))
 
@@ -2109,6 +2111,8 @@ class MainWindow(QMainWindow):
         if image.isNull():
             self._thumb_cache[path] = False
             icon = None
+            if not thumbs.is_image(path):
+                return  # a model we cannot draw is not "damaged"; leave the row as it is
         else:
             pixmap = QPixmap.fromImage(image)
             self._thumb_cache[path] = pixmap
@@ -2726,6 +2730,7 @@ def run_selftest(window: MainWindow) -> None:
     idlg.deleteLater()
     assert window._images_btn is not None and window._images_sens.currentText() == "Normal"
     assert window._videos_btn is not None and window._videos_sens.currentText() == "Normal"
+    assert thumbs.has_thumbnail("a.png") and not thumbs.has_thumbnail("a.txt"), "thumbnail types"
     # Compare view: opens with one pane per file (max 4), starts nothing playing, closes cleanly.
     from compare_dialog import CompareDialog
     pair = sorted(os.path.join(r, n) for r, _d, names in os.walk(testdata) for n in names)[:2]
