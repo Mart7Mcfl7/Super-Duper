@@ -2,7 +2,7 @@
 
 > **Beta (v0.1.0-beta).** It is built to be cautious, but it moves files. **Back up anything you care about first.** Files only ever go to your system Trash (never permanently deleted), and **Undo last Trash** restores the most recent run, but Undo cannot restore files you have already emptied from the Trash. Developed and tested on Linux with Python 3.14; other platforms are untested.
 
-Finds duplicate files and moves the extra copies to the system Trash. It also finds the *same music*, the *same picture* and the *same video* saved more than once, even when the tags, size, encoding or quality differ, and lets you preview, play and compare the copies side by side before you decide. It also shows thumbnails and previews of 3D print models (STL).
+Finds duplicate files and moves the extra copies to the system Trash. It also finds the *same music*, the *same picture* and the *same video* saved more than once, even when the tags, size, encoding or quality differ, and lets you preview, play and compare the copies side by side before you decide. It also shows thumbnails and previews of 3D print models (STL) and finds the same model saved more than once.
 
 ## Highlights
 - **Verified by content**: Trash is only offered after a full-file BLAKE3 check.
@@ -11,6 +11,7 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 - **Music duplicates**: finds retagged copies exactly, and the same tune in another format or bitrate by its sound.
 - **Similar pictures**: finds resized, re-saved or recompressed copies of the same picture.
 - **Similar videos**: finds re-encoded, resized, recompressed or watermarked copies of the same video by comparing a few sampled frames (whole-file copies, not clips cut from a longer video).
+- **Similar 3D models**: finds the same STL saved more than once - re-exported, repaired, moved, rotated or lightly edited - and tells mirror images (left/right parts) apart from copies. The review window re-groups live as you move its "alike" slider.
 - **3D print model previews**: thumbnails in the list and a large render in the preview panel for `.stl` files (binary and ASCII), with triangle count and size, drawn by the app itself, so there is no 3D viewer to install.
 - **Preview, play and compare**: a built-in preview panel and audio/video player, and a side-by-side compare view that highlights what differs between copies, so you judge by eye and ear. Nothing is chosen for you.
 - **Damaged-copy review**: finds images that will not open but have a readable twin.
@@ -66,18 +67,33 @@ For music, pictures and videos, use **Find music duplicates...**, **Find similar
 - **Find music duplicates** (optional, see below) finds the same music in different files: identical audio with different tags or names, and the same tune in a different encoding (a 128 kbps MP3 and a FLAC of one track). Matches are shown as groups with format, bitrate, length, tags and album, with a suggested copy to keep (lossless first, then higher bitrate, then tagged). Nothing is pre-selected, at least one copy of every track always stays, and removed files go to the Trash (Undo works).
 - **Find similar pictures** (optional, see below) finds the same picture saved more than once: resized, re-saved or recompressed copies that a byte-for-byte check cannot see. Shown with thumbnails, the suggested copy to keep marked (most pixels, then lossless, then the bigger file). Nothing is pre-selected, at least one copy of every picture stays, and removed files go to the Trash (Undo works).
 - **Find similar videos** (optional, see below) finds the same video saved more than once: re-encoded, resized, recompressed or watermarked copies. Groups show length, resolution and size with the suggested copy to keep (most pixels, then the bigger file); nothing is pre-selected and removed files go to the Trash (Undo works). Whole-file copies only: a clip cut out of a longer video is not found.
+- **Find similar 3D models** (optional, needs `numpy`) compares STL files by shape: it groups identical geometry, the same shape and size (moved, rotated, re-exported or lightly edited), optionally the same shape at a different size, and lists mirror images (left/right pairs) separately without tick boxes, since they are different parts. The review window has an "alike" slider and checkboxes that re-group instantly (no rescan), shows triangle count, size and volume for each copy, and never selects anything for you.
 - **Preview panel** (checkbox, on by default) on the right of the list: a large picture or type icon plus type, extension, exact size, dimensions, dates and folder of the selected file, and a built-in **audio/video player** (Qt Multimedia, nothing extra to install) with play/pause, seek and volume. **Autoplay** (checkbox, on by default) starts music and video as soon as you select the file. Playback stops when the selection moves and before any Trash, so a playing file is never held open.
 - **Compare side by side** (right-click rows or a group in the list, or the button in the music, picture and video review windows): up to four copies next to each other, each with its own preview/player; facts that differ between the copies (size, resolution, bitrate, ...) are highlighted in orange. By default starting one copy pauses the others; "Play all" starts them together. Read-only: it never changes a file.
 - Scanning your whole home folder or `/` asks for confirmation first.
 
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
-`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `meshpreview.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `meshpreview.py`, `models.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
 
 ## 3D model previews
 `meshpreview.py` draws STL models itself (numpy to read the triangles, Qt to draw them), so it works wherever the app does with no extra install beyond `numpy`. Very large meshes are thinned first, so a model of a million triangles still draws in well under a second. The picture is for recognising a model, not measuring it.
 
 It is built so another renderer can be added later without touching the rest of the app, for example the optional [F3D](https://f3d.app/) viewer (BSD licence), which looks nicer and reads more formats: write one small function `backend(path, size, budget) -> (QImage, info) | None` and call `meshpreview.register_backend(backend, first=True)`. Backends are tried in order and the built-in renderer is always the fallback. New file formats are one entry in `meshpreview.LOADERS`.
+
+## Similar 3D models (optional)
+Needs only `numpy` (`requirements-images.txt`). STL files only (binary and ASCII); 3MF and other formats are not compared yet.
+
+How it works: each model is turned to a standard orientation along its principal axes, so moving or rotating it changes nothing, and drawn as a 96 x 96 x 96 "shell" of occupied cells (cells are about 1 % of the model's longest side). Two models are *alike* when almost all of one's shell lies within a cell of the other's, tried in every way the standard orientation can be turned. The best *mirrored* fit is tracked separately, so a left part and its right-hand twin are recognised as mirror images instead of copies. Surface area and volume are kept as evidence. The search stores every pair that is at least 70 % alike; the review window groups them for any setting instantly:
+- **Alike at least** (slider; Strict 99 %, Normal 97 %, Loose 92 %): lower finds looser matches.
+- **Identical geometry**: the same triangles in the same place (a re-save). **Same shape and size**: moved, rotated, re-exported, repaired or lightly edited copies. **Allow different sizes** adds the same shape at another scale (50 % and 100 % copies, mm vs inches).
+- **Show mirror images** lists left/right pairs for information; they cannot be ticked.
+
+Tested on a real folder of 165 STLs (2.2 GB, 43 million triangles): the known repaired and edited copies ("Fixed", "Magnet", re-oriented, re-saved) scored 99 to 100 %, different parts scored well below 90 %, and left/right pairs were found as mirrors. Limits, on purpose:
+- A small edit (a hole, a magnet pocket) still scores very high: check the triangle count, size and volume columns and use **Compare side by side...**. Parts that differ only in small details look alike by shape.
+- Very symmetric parts are their own mirror image, so they are treated as the same shape.
+- The first scan reads every file in full, so a big library on a network share is slow (the cache makes repeat scans fast); copying the folder locally first helps.
+- Files over 200 MB are skipped.
 
 ## Similar videos (optional)
 Needs `av` (PyAV, which bundles FFmpeg) and `numpy`: `.venv/bin/pip install -r requirements-video.txt`. Without them the app runs normally and the button explains what to install.

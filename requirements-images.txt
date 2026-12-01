@@ -1,4 +1,4 @@
 # Optional: similar-picture detection (Find similar pictures...).
-# Also used to draw thumbnails of 3D print models (.stl).
+# Also used to draw thumbnails of 3D print models (.stl) and to find similar 3D models.
 # Plain pip wheel: no system packages, no sudo. Hashing uses Qt (already required).
 numpy>=1.26

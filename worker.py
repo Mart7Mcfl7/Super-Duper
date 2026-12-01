@@ -676,3 +676,49 @@ class VideoWorker(QObject):
     def cancel(self):
         self._cancel_flag.set()
 
+
+class ModelWorker(QObject):
+    """Scans folders and finds the same 3D model (STL) saved more than once (see models.py)."""
+
+    progress = Signal(str, int, int)  # phase, done, total
+    finished = Signal(dict, bool)     # result {"files", "edges"}, cancelled
+    failed = Signal(str)              # error message
+
+    def __init__(self, roots, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+        self._cancel_flag = threading.Event()
+
+    def run(self):
+        try:
+            import models  # needs numpy: imported here so the app starts without it
+
+            entries, _ = scan(
+                self._roots,
+                exclude_dirs_for(self._roots, self._skip_hidden),
+                cancel_flag=self._cancel_flag,
+                skip_hidden=self._skip_hidden,
+                skip_projects=self._skip_projects,
+            )
+            last = {"t": 0.0, "phase": ""}
+
+            def on_progress(phase: str, done: int, total: int) -> None:
+                now = time.monotonic()
+                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
+                    last["t"], last["phase"] = now, phase
+                    self.progress.emit(phase, done, total)
+
+            result = models.find_model_matches(
+                entries, cache_path=self._cache_path,
+                progress_cb=on_progress, cancel_flag=self._cancel_flag,
+            )
+            self.finished.emit(result or {"files": [], "edges": []}, self._cancel_flag.is_set())
+        except Exception as e:
+            self.failed.emit(str(e))
+
+    def cancel(self):
+        self._cancel_flag.set()
+
