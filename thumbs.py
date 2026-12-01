@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 
 import meshpreview
+import renderer
 
 THUMB_SIZE = 72
 # Skip absurdly large images instead of decoding them (memory / time).
@@ -49,24 +50,40 @@ class ThumbEmitter(QObject):
     """Lives in the main thread; tasks emit through it from worker threads."""
 
     done = Signal(str, QImage)  # path, thumbnail (null image = could not load)
+    skipped = Signal(str)       # path: not drawn (scrolled away); try again when it is on screen
+    deferred = Signal(str)      # path: a big model on a network share; its thumbnail comes once it is selected
 
 
 class ThumbTask(QRunnable):
-    def __init__(self, path: str, emitter: ThumbEmitter, size: int = THUMB_SIZE) -> None:
+    def __init__(self, path: str, emitter: ThumbEmitter, size: int = THUMB_SIZE, wanted=None,
+                 background: bool = False) -> None:
         super().__init__()
         self._path = path
         self._emitter = emitter
         self._size = size
+        self._wanted = wanted   # callable(path) -> bool: is the row still on screen?
+        self._background = background   # slow-lane job: a big network model IS read and drawn
 
     def run(self) -> None:
         image = QImage()
         try:
+            if self._wanted is not None and not self._wanted(self._path):
+                self._emitter.skipped.emit(self._path)   # scrolled away while waiting: do no work
+                return
             if meshpreview.is_model(self._path):
-                # 3D print model: drawn at double size and scaled down for a smooth edge.
-                drawn = meshpreview.render_file(self._path, self._size * 2, meshpreview.THUMB_BUDGET)
-                if drawn is not None:
-                    image = drawn[0].scaled(self._size, self._size, Qt.KeepAspectRatio,
-                                            Qt.SmoothTransformation)
+                # 3D print model: drawn (in a separate process, with a disk cache) at double
+                # size and scaled down for a smooth edge. A big model on a network share is
+                # only shown if it is already cached; selecting it still draws the preview.
+                drawn = renderer.service("thumb").render(
+                    self._path, self._size * 2, meshpreview.THUMB_BUDGET,
+                    cache_only=(not self._background) and renderer.is_big_network_model(self._path))
+                if drawn is None:
+                    if (not self._background) and renderer.is_big_network_model(self._path):
+                        self._emitter.deferred.emit(self._path)
+                        return
+                else:
+                    image = QImage.fromData(drawn[0], "PNG").scaled(
+                        self._size, self._size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             elif os.path.getsize(self._path) <= MAX_FILE_BYTES:
                 reader = QImageReader(self._path)
                 reader.setAutoTransform(True)  # honour EXIF rotation

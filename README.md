@@ -43,7 +43,7 @@ Optional extras, installed the same way (the app tells you if a button needs one
 On Debian/Ubuntu the venv module can be a separate package (`sudo apt install python3-venv`).
 
 ## Quick start
-1. **Add Folder...** (try a small one first), then **Scan**.
+1. **Add Folder...** (try a small one first), then **Scan**. For a folder on a NAS or other network share, mount it in your file manager first, then use the shortcuts in the folder picker's sidebar, or **Add network folder...** and paste its address (for example `smb://nas.local/share/Folder`).
 2. **Verify by content**. Trash is unavailable until this finishes.
 3. Mark the copies to remove with **Select...** (nothing is pre-selected; **Add Keep Folder...** protects the copies you want to keep). Double-click a file to open it and compare.
 4. **Move selected to Trash...**, read the confirmation, and use **Undo last Trash** if you change your mind.
@@ -58,7 +58,7 @@ For music, pictures and videos, use **Find music duplicates...**, **Find similar
 - **Project folders and unpacked apps** (containing `.git`, `.hg`, `.svn`, `package.json`, `pyproject.toml`, `Cargo.toml`, `CMakeLists.txt`, or a Firefox profile's `prefs.js`/`compatibility.ini`) are skipped and protected.
 - **Database files** (`.sqlite`, `.db`, `-wal`, `-shm`, `-journal`) are always protected.
 - Groups whose files have **different names** are labelled, and the Trash confirmation warns about them (programs often load identical files by name).
-- System folders (`/usr`, `/etc`, `/opt`, `/var`, ...) are always protected.
+- System folders (`/usr`, `/etc`, `/opt`, `/var`, ...) are always protected. Network shares and removable drives (mounted under `/run`) are your files, not system files, so they are not treated as system folders. Moving a file to the Trash on a share that has no Trash fails safely: the file stays where it is.
 - Empty files are never auto-selected, "Include empty files" always starts unticked, and the confirmation warns if any are included.
 - **Undo last Trash** restores the most recent run. It never overwrites, and it can't restore files you already emptied from the Trash. Each move is logged with its Trash location (`trash-log.txt` in the app data folder, `~/.local/share/super-duper/` on Linux).
 - **Trace usage** looks for evidence that something depends on a file: open in a running program, symlinks, system packages, git, and text files that mention its name. **Safe delete** traces the selection, adds everything with evidence to the **Safe list** (kept, never trashable), then offers to trash only the rest. The Safe list is editable, and **Add to safe list** (button or right-click) protects any highlighted files or groups directly, with no ticking or tracing needed. In the trace results you can also highlight rows (even ones with no evidence) and add just those. No evidence does not prove a file is unused.
@@ -74,7 +74,12 @@ For music, pictures and videos, use **Find music duplicates...**, **Find similar
 
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
-`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `meshpreview.py`, `models.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `meshpreview.py`, `models.py`, `netfolders.py`, `renderer.py`, `previewcache.py`, `timing.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+
+## Speed on big models and network shares
+Model previews are drawn in a separate process, so drawing never holds up the window, and every finished picture is cached on disk next to the Undo log (`previews-cache.sqlite`, at most 300 MB, redrawn if the file changes), so clicking a file you have seen before, or restarting the app, shows it at once. Thumbnails of 3D models on a network share are drawn in the background, one at a time and only while the app is idle (they pause for two seconds after each click, and during scans and other work), so browsing a NAS is never held up by them; until a big model's thumbnail is ready its row shows a "3D" tile, and selecting the file draws it at once (the preview caches its thumbnail too). Thumbnails for rows you have scrolled past are skipped.
+
+If something feels slow, run `SUPERDUPER_TIMING=1 ./run.sh`: the app then writes `timing.log` (in the same folder as the Undo log) with the time each preview and thumbnail took to read, draw and appear, whether the cache answered, and every moment the window froze for more than a tenth of a second. It records file names only, never contents.
 
 ## 3D model previews
 `meshpreview.py` draws STL models itself (numpy to read the triangles, Qt to draw them), so it works wherever the app does with no extra install beyond `numpy`. Very large meshes are thinned first, so a model of a million triangles still draws in well under a second. The picture is for recognising a model, not measuring it.

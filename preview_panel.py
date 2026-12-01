@@ -9,6 +9,7 @@ a row never blocks the window.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 
 from PySide6.QtCore import (
@@ -23,9 +24,11 @@ from PySide6.QtWidgets import (
 )
 
 import meshpreview
+import renderer
 import thumbs
+import timing
 
-PREVIEW_SIZE = 640          # longest side of the decoded preview, in pixels
+PREVIEW_SIZE = 640          # longest side of a decoded picture preview, in pixels
 MIN_PANEL_WIDTH = 220
 EMPTY_TEXT = "Select a file to see its preview"
 FIELD_NAMES = ("Type", "Extension", "Size", "Dimensions", "Model", "Duration", "Video", "Audio",
@@ -68,9 +71,12 @@ class _PreviewTask(QRunnable):
         info = ""
         try:
             if meshpreview.is_model(self._path):
-                drawn = meshpreview.render_file(self._path, PREVIEW_SIZE, meshpreview.PREVIEW_BUDGET)
+                # drawn in a separate process (and cached on disk), so the window never waits for it
+                drawn = renderer.service("preview").render(
+                    self._path, meshpreview.PREVIEW_PX, meshpreview.PREVIEW_BUDGET,
+                    also=[(thumbs.THUMB_SIZE * 2, meshpreview.THUMB_BUDGET)])
                 if drawn is not None:
-                    image, info = drawn
+                    image, info = QImage.fromData(drawn[0], "PNG"), drawn[1]
             elif os.path.getsize(self._path) <= thumbs.MAX_FILE_BYTES:
                 reader = QImageReader(self._path)
                 reader.setAutoTransform(True)  # honour EXIF rotation
@@ -306,6 +312,7 @@ def format_rate(bps: int) -> str:
 class PreviewPanel(QFrame):
     """Large picture plus file facts for the file currently selected."""
 
+    model_cached = Signal(str)  # a 3D model was drawn: its list thumbnail is now in the disk cache too
     facts_changed = Signal()   # a fact (e.g. duration) became known after the file was shown
     playback_started = Signal()
 
@@ -400,6 +407,13 @@ class PreviewPanel(QFrame):
 
     def show_file(self, path: str) -> None:
         """Show the preview and facts for `path`."""
+        watch = timing.Stopwatch()
+        self._clicked_at = time.perf_counter()
+        self._show_file(path)
+        if path:
+            timing.log("preview_main_thread", file=os.path.basename(path), ms=watch.ms())
+
+    def _show_file(self, path: str) -> None:
         if not path:
             self.clear()
             return
@@ -560,10 +574,13 @@ class PreviewPanel(QFrame):
             self._cache[path] = QPixmap.fromImage(image)
             if info:
                 self._model_info[path] = info
+                self.model_cached.emit(path)
         while len(self._cache) > 12:  # previews are big; keep only a few
             self._cache.pop(next(iter(self._cache)))
         if path != self._path:
             return  # the selection moved on
+        timing.log("preview_shown", file=os.path.basename(path), ok=not image.isNull(),
+                   click_to_shown_ms=(time.perf_counter() - getattr(self, "_clicked_at", time.perf_counter())) * 1000.0)
         if image.isNull():
             if meshpreview.is_model(path):
                 self._picture.show_pixmap(self._type_icon(QFileInfo(path)))

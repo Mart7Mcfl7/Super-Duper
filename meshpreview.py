@@ -28,7 +28,9 @@ from typing import Callable, Optional
 
 MAX_FILE_BYTES = 400 * 1024 * 1024
 THUMB_BUDGET = 4_000        # triangles drawn for a small list thumbnail
-PREVIEW_BUDGET = 40_000     # triangles drawn for the large preview
+PREVIEW_BUDGET = 30_000     # triangles drawn for the large preview
+PREVIEW_PX = 480            # side of the large preview picture (the panel scales it to fit)
+RENDER_VERSION = 2          # bump when the drawing changes, so cached pictures are redrawn
 BACKGROUND = (52, 58, 68)
 MODEL_COLOUR = (150, 190, 235)
 
@@ -212,14 +214,19 @@ def _rasterize(px, py, z, side: int):
     return owner.reshape(side, side)
 
 
-def render(tris, size: int, budget: int):
-    """Draw the triangles into a square QImage of `size` pixels."""
+def render(tris, size: int, budget: int, timings: Optional[dict] = None):
+    """Draw the triangles into a square QImage of `size` pixels. `timings`, if given, is
+    filled with the milliseconds spent thinning ("simplify_ms") and drawing ("draw_ms")."""
+    import time
+
     import numpy as np
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
 
+    t0 = time.perf_counter()
     side = size * SUPERSAMPLE
     tris = simplify(tris, budget).astype(np.float64)
+    t1 = time.perf_counter()
     background = np.array(BACKGROUND, dtype=np.uint8)
     canvas = np.empty((side, side, 3), dtype=np.uint8)
     canvas[:] = background
@@ -244,7 +251,11 @@ def render(tris, size: int, budget: int):
         hit = owner >= 0
         canvas[hit] = colours[owner[hit]]
     big = QImage(canvas.data, side, side, 3 * side, QImage.Format_RGB888).copy()
-    return big.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out = big.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if timings is not None:
+        timings["simplify_ms"] = (t1 - t0) * 1000.0
+        timings["draw_ms"] = (time.perf_counter() - t1) * 1000.0
+    return out
 
 
 # --- backends ----------------------------------------------------------------
@@ -252,13 +263,18 @@ def render(tris, size: int, budget: int):
 Backend = Callable[[str, int, int], Optional[tuple]]
 
 
-def _builtin_backend(path: str, size: int, budget: int):
+def _builtin_backend(path: str, size: int, budget: int, timings: Optional[dict] = None):
+    import time
+
     ext = os.path.splitext(path)[1][1:].lower()
     loader = LOADERS.get(ext)
     if loader is None or not numpy_available():
         return None
+    t0 = time.perf_counter()
     tris = loader(path)
-    return render(tris, size, budget), describe(mesh_info(tris))
+    if timings is not None:
+        timings["load_ms"] = (time.perf_counter() - t0) * 1000.0
+    return render(tris, size, budget, timings), describe(mesh_info(tris))
 
 
 _extra_backends: list[Backend] = []
@@ -272,11 +288,40 @@ def register_backend(fn: Backend, first: bool = False) -> None:
         _extra_backends.append(fn)
 
 
-def render_file(path: str, size: int, budget: int = THUMB_BUDGET):
-    """(QImage, info text) for a model file, or None when it cannot be drawn."""
+def render_file_multi(path: str, specs, timings: Optional[dict] = None):
+    """Draw one model at several sizes while reading the file only ONCE.
+
+    specs is a list of (size, budget); returns a list of (QImage, info text), one per spec,
+    or None when the model cannot be drawn. Another registered backend gets one call per spec.
+    """
+    import time
+
+    if not _extra_backends and numpy_available():
+        loader = LOADERS.get(os.path.splitext(path)[1][1:].lower())
+        if loader is not None:
+            try:
+                t0 = time.perf_counter()
+                tris = loader(path)
+                if timings is not None:
+                    timings["load_ms"] = (time.perf_counter() - t0) * 1000.0
+                info = describe(mesh_info(tris))
+                return [(render(tris, size, budget, timings if k == 0 else None), info)
+                        for k, (size, budget) in enumerate(specs)]
+            except Exception:
+                return None
+    out = [render_file(path, size, budget, timings if k == 0 else None) for k, (size, budget) in enumerate(specs)]
+    return None if any(o is None for o in out) else out
+
+
+def render_file(path: str, size: int, budget: int = THUMB_BUDGET, timings: Optional[dict] = None):
+    """(QImage, info text) for a model file, or None when it cannot be drawn.
+    `timings`, if given, is filled with load/simplify/draw milliseconds by the built-in renderer."""
     for backend in _extra_backends + [_builtin_backend]:
         try:
-            result = backend(path, size, budget)
+            if backend is _builtin_backend:
+                result = backend(path, size, budget, timings)
+            else:
+                result = backend(path, size, budget)
         except Exception:
             result = None  # a broken file or backend must never break the window
         if result is not None:

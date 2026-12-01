@@ -10,6 +10,7 @@ how to build and execute a trash plan.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import sys
@@ -47,6 +48,15 @@ def _system_dirs():
 
 def _real(path):
     return os.path.normcase(os.path.realpath(path))
+
+
+# Drives the user mounted (network shares, removable media) live under /run on
+# Linux, but they are the user's files, not the operating system's.
+_USER_MOUNT = re.compile(r"^/run/(user/\d+/gvfs|media)(/|$)")
+
+
+def _is_user_mount(path):
+    return sys.platform.startswith("linux") and bool(_USER_MOUNT.match(path))
 
 
 def _under(path, folder):
@@ -104,7 +114,7 @@ class Protection:
     def _reason_for_dir(self, parent):
         real = _real(parent)
         for folder in self._system:
-            if _under(real, folder):
+            if _under(real, folder) and not _is_user_mount(real):
                 return f"system folder {folder}"
         for folder in self.keep_dirs:
             if _under(real, folder):
@@ -771,6 +781,11 @@ if __name__ == "__main__":
         assert prot.reason(os.path.join(proj, "a.txt")), "project file must be protected"
         assert "project" in prot.reason(os.path.join(proj, "a.txt"))
         assert prot.reason("/usr/share/x.txt") and prot.reason("/etc/hosts")
+        if sys.platform.startswith("linux"):
+            # a mounted network share / removable drive under /run is the user's, not the system's
+            assert prot.reason("/run/lock/x") and prot.reason("/run/user/1000/bus")
+            assert not prot.reason("/run/user/1000/gvfs/smb-share:server=nas,share=d/x.stl")
+            assert not prot.reason("/run/media/alice/USB/x.jpg")
         assert prot.reason(os.path.join(td, "keepsake", "a.txt")) is None, "prefix must match whole folder names"
         # protect_projects off -> project files are fine
         assert Protection(roots=[td], protect_projects=False).reason(os.path.join(proj, "a.txt")) is None

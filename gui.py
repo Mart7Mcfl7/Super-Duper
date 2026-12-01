@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QListWidget,
     QMainWindow,
@@ -69,7 +70,11 @@ from PySide6.QtWidgets import (
 import audio
 import cleanup
 import export
+import meshpreview
+import netfolders
+import renderer
 import thumbs
+import timing
 import tracing
 from damaged_dialog import DamagedDialog
 from compare_dialog import compare_paths
@@ -91,6 +96,11 @@ DEFAULT_COLUMN_WIDTHS = (560, 90, 380, 150)  # Name, Size, Folder, Modified
 # At most this many groups (largest first) are drawn in the tree. Huge result
 # sets froze the window; the full list stays in memory for Verify and Export.
 MAX_DISPLAY_GROUPS = 2000
+
+# Background thumbnails (network models): check this often, and wait this long after the
+# last click or other work before starting the next one, so previews and scans come first.
+BACKGROUND_TICK_MS = 700
+BACKGROUND_IDLE_SECONDS = 2.0
 
 
 # Extensions that run something when "opened" (scripts, installers, launchers).
@@ -226,6 +236,21 @@ class MainWindow(QMainWindow):
         self._thumb_pool.setMaxThreadCount(2)  # gentle on spinning / NTFS drives
         self._thumb_emitter = thumbs.ThumbEmitter(self)
         self._thumb_emitter.done.connect(self._on_thumb_ready)
+        self._thumb_emitter.skipped.connect(lambda p: self._thumb_pending.discard(p))
+        self._thumb_emitter.deferred.connect(self._on_thumb_deferred)
+        self._thumb_emitter.skipped.connect(lambda p: setattr(self, "_bg_current", None) if p == self._bg_current else None)
+        self._thumb_wanted: set = set()   # rows on screen now; queued thumbnails for others are skipped
+        # Slow lane: thumbnails of 3D models on network shares are drawn in the background,
+        # one at a time, and only while the app is otherwise idle (see _background_tick).
+        self._bg_queue: list = []
+        self._bg_current: str | None = None
+        self._bg_pool = QThreadPool(self)
+        self._bg_pool.setMaxThreadCount(1)
+        self._last_click = 0.0
+        self._bg_timer = QTimer(self)
+        self._bg_timer.setInterval(BACKGROUND_TICK_MS)
+        self._bg_timer.timeout.connect(self._background_tick)
+        self._bg_timer.start()
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setSingleShot(True)
         self._thumb_timer.timeout.connect(self._request_visible_thumbnails)
@@ -240,6 +265,18 @@ class MainWindow(QMainWindow):
         font.setBold(True)
         painter.setFont(font)
         painter.drawText(self._thumb_broken.rect(), Qt.AlignCenter, "?")
+        painter.end()
+        # A big 3D model on a network share is not read just for a list icon: this tile stands in
+        # until it has been selected once (the preview then caches its thumbnail).
+        self._thumb_deferred = QPixmap(thumbs.THUMB_SIZE, thumbs.THUMB_SIZE)
+        self._thumb_deferred.fill(QColor(52, 58, 68))
+        painter = QPainter(self._thumb_deferred)
+        painter.setPen(QColor(150, 190, 235))
+        font = painter.font()
+        font.setPointSize(16)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(self._thumb_deferred.rect(), Qt.AlignCenter, "3D")
         painter.end()
         self._damaged_thread: QThread | None = None
         self._damaged_worker: DamagedWorker | None = None
@@ -271,9 +308,44 @@ class MainWindow(QMainWindow):
             QStandardPaths.writableLocation(QStandardPaths.AppDataLocation),
             "trash-log.txt",
         )
+        data_dir = os.path.dirname(self._log_path)
+        timing.set_path(os.path.join(data_dir, "timing.log"))   # only written when SUPERDUPER_TIMING=1
+        renderer.configure(os.path.join(data_dir, "previews-cache.sqlite"),
+                           use_processes=not os.environ.get("SUPERDUPER_NO_RENDER_PROCESS"))
+        self._start_stall_watch()
         self._build_ui()
         self._load_settings()
         self._refresh_undo_button()
+
+    def _start_stall_watch(self) -> None:
+        """With SUPERDUPER_TIMING=1: log every moment the window froze for over 120 ms."""
+        if not timing.enabled():
+            return
+        import faulthandler
+
+        self._stall_last = time.perf_counter()
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setInterval(40)
+        # If the window stays frozen for 3 s, Python writes what EVERY thread is doing into the
+        # timing log (that is what shows where it is stuck). The timer re-arms it on every beat.
+        try:
+            os.makedirs(os.path.dirname(timing.path()), exist_ok=True)
+            self._stall_dump_file = open(timing.path(), "a", encoding="utf-8")
+        except OSError:
+            self._stall_dump_file = None
+
+        def beat() -> None:
+            now = time.perf_counter()
+            late = (now - self._stall_last) * 1000.0 - 40.0
+            self._stall_last = now
+            if self._stall_dump_file is not None:
+                faulthandler.cancel_dump_traceback_later()
+                faulthandler.dump_traceback_later(3, file=self._stall_dump_file)
+            if late > 120.0:
+                timing.log("ui_stall", ms=late)
+
+        self._stall_timer.timeout.connect(beat)
+        self._stall_timer.start()
 
     def _build_ui(self) -> None:
         """Build the layout: top bar, options, action row, tree, progress, status."""
@@ -290,9 +362,17 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self._folder_list, stretch=1)
         self._add_btn = QPushButton("Add Folder...")
         self._add_btn.clicked.connect(self._on_add_folder)
+        self._net_btn = QPushButton("Add network folder...")
+        self._net_btn.setToolTip(
+            "Add a folder on a network share (NAS) by its address, e.g. "
+            "smb://nas.local/share/Folder. The share must be mounted by your desktop "
+            "(open it once in the file manager); this finds where it is mounted."
+        )
+        self._net_btn.clicked.connect(self._on_add_network_folder)
         self._remove_btn = QPushButton("Remove Selected")
         self._remove_btn.clicked.connect(self._on_remove_folder)
         top_layout.addWidget(self._add_btn)
+        top_layout.addWidget(self._net_btn)
         top_layout.addWidget(self._remove_btn)
         layout.addWidget(top)
 
@@ -599,6 +679,7 @@ class MainWindow(QMainWindow):
         self._splitter.setStretchFactor(1, 0)
         self._splitter.setSizes([780, 320])
         self._tree.currentItemChanged.connect(self._on_current_item_changed)
+        self._preview.model_cached.connect(lambda _p: self._schedule_thumbnails())
         layout.addWidget(self._splitter, stretch=1)
         self._tree.verticalScrollBar().valueChanged.connect(lambda _v: self._schedule_thumbnails())
         self._tree.expanded.connect(lambda _i: self._schedule_thumbnails())
@@ -616,13 +697,51 @@ class MainWindow(QMainWindow):
 
     def _on_add_folder(self) -> None:
         """Add a folder to the list via a folder picker."""
-        folder = QFileDialog.getExistingDirectory(self, "Select Folder to Scan")
+        folder = self._choose_folder("Select Folder to Scan")
         if folder:
             self._folder_list.addItem(folder)
 
+    def _choose_folder(self, title: str) -> str:
+        """Folder picker with shortcuts to mounted network shares and drives in its sidebar."""
+        dialog = QFileDialog(self, title)
+        dialog.setFileMode(QFileDialog.Directory)
+        dialog.setOption(QFileDialog.ShowDirsOnly, True)
+        known = {u.toLocalFile() for u in dialog.sidebarUrls()}
+        dialog.setSidebarUrls(dialog.sidebarUrls() + [
+            QUrl.fromLocalFile(p) for p in netfolders.shortcut_paths() if p not in known])
+        if dialog.exec() == QDialog.Accepted and dialog.selectedFiles():
+            return dialog.selectedFiles()[0]
+        return ""
+
+    def _on_add_network_folder(self) -> None:
+        """Add a network folder from the address a file manager shows (smb://host/share/folder)."""
+        text, ok = QInputDialog.getText(
+            self, "Add network folder",
+            "Address of the folder on the network share, as shown in your file manager:\n"
+            "for example  smb://nas.local/share/Folder   (no password is needed or stored here)",
+        )
+        if not ok or not text.strip():
+            return
+        path, message = netfolders.resolve_location(text)
+        if path is None and "not mounted" in message:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                mounted = netfolders.try_mount(text)
+            finally:
+                QApplication.restoreOverrideCursor()
+            if mounted:
+                path, message = netfolders.resolve_location(text)
+        if path is None:
+            QMessageBox.information(self, "Add network folder", message)
+            return
+        existing = [self._folder_list.item(i).text() for i in range(self._folder_list.count())]
+        if path not in existing:
+            self._folder_list.addItem(path)
+            self._refresh_trace_buttons()
+
     def _on_add_keep_folder(self) -> None:
         """Add a protected "keep" folder via a folder picker."""
-        folder = QFileDialog.getExistingDirectory(self, "Select Folder to Keep")
+        folder = self._choose_folder("Select Folder to Keep")
         if folder and folder not in self._keep_folders():
             self._keep_list.addItem(folder)
             self._refresh_protection()
@@ -891,6 +1010,7 @@ class MainWindow(QMainWindow):
         """Disable/enable the scan-related widgets and the progress bar."""
         self._scan_btn.setEnabled(not scanning)
         self._add_btn.setEnabled(not scanning)
+        self._net_btn.setEnabled(not scanning)
         self._remove_btn.setEnabled(not scanning)
         self._mode_exact.setEnabled(not scanning)
         self._mode_similar.setEnabled(not scanning)
@@ -920,8 +1040,13 @@ class MainWindow(QMainWindow):
         """Save settings, cancel any running scan or verification and wait for the threads."""
         self._preview.release_media()
         self._save_settings()
+        self._bg_queue = []
+        self._bg_timer.stop()
+        self._bg_pool.clear()
+        self._bg_pool.waitForDone(3000)
         self._thumb_pool.clear()
         self._thumb_pool.waitForDone(3000)
+        renderer.shutdown()
         for thread_attr, worker_attr in (
             ("_thread", "_worker"),
             ("_hash_thread", "_hash_worker"),
@@ -1042,6 +1167,7 @@ class MainWindow(QMainWindow):
             self._tree.setUpdatesEnabled(True)
 
         self._schedule_thumbnails()
+        self._queue_background_thumbs()
         shown = len(items)
         protected_note = (
             f" - {protected_count} protected (italic, cannot be trashed)"
@@ -1858,6 +1984,7 @@ class MainWindow(QMainWindow):
 
     def _on_current_item_changed(self, current, _previous=None) -> None:
         """Show the newly selected file row in the preview panel."""
+        self._last_click = time.monotonic()   # a click pauses the background thumbnails for a moment
         if not self._show_preview.isChecked():
             return  # hidden: do no work and never start playback
         if current is None or current.parent() is None:  # nothing, or a group title row
@@ -2191,23 +2318,68 @@ class MainWindow(QMainWindow):
         limit = tree.viewport().rect().bottom() + tree.viewport().height() // 2
         item = tree.itemAt(0, 0)
         steps = 0
+        wanted: set = set()
         while item is not None and steps < 400:
             if tree.visualItemRect(item).top() > limit:
                 break
             if item.parent() is not None:
                 path = os.path.join(item.data(0, Qt.UserRole) or "", item.text(0))
+                wanted.add(path)
                 if (
                     path in self._thumb_items
                     and path not in self._thumb_cache
                     and path not in self._thumb_pending
                 ):
                     self._thumb_pending.add(path)
-                    self._thumb_pool.start(thumbs.ThumbTask(path, self._thumb_emitter))
+                    self._thumb_pool.start(thumbs.ThumbTask(
+                        path, self._thumb_emitter, wanted=lambda p: p in self._thumb_wanted))
             item = tree.itemBelow(item)
             steps += 1
+        self._thumb_wanted = wanted
+
+    def _queue_background_thumbs(self) -> None:
+        """After the list is drawn: queue the 3D models that live on a network share."""
+        self._bg_queue = []
+        if not self._show_thumbs.isChecked():
+            return
+        for i in range(self._tree.topLevelItemCount()):
+            top = self._tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                child = top.child(j)
+                path = os.path.join(child.data(0, Qt.UserRole) or "", child.text(0))
+                if (meshpreview.is_model(path) and netfolders.is_network_path(path)
+                        and path not in self._thumb_cache and path not in self._bg_queue):
+                    self._bg_queue.append(path)
+
+    def _background_tick(self) -> None:
+        """Start the next background thumbnail when nothing else is going on."""
+        if (not self._bg_queue or self._bg_current is not None or self._is_busy()
+                or time.monotonic() - self._last_click < BACKGROUND_IDLE_SECONDS
+                or not self._show_thumbs.isChecked()):
+            return
+        path = self._bg_queue.pop(0)
+        if path in self._thumb_cache or path not in self._thumb_items:
+            return
+        self._bg_current = path
+        self._bg_pool.start(thumbs.ThumbTask(path, self._thumb_emitter, background=True))
+
+    def _on_thumb_deferred(self, path: str) -> None:
+        """A big model on a network share: show a 3D tile now; its picture appears after it is selected."""
+        self._thumb_pending.discard(path)
+        for item in self._thumb_items.get(path, ()):
+            try:
+                if item.icon(0).isNull():
+                    item.setIcon(0, QIcon(self._thumb_deferred))
+                    item.setToolTip(0, f"{item.toolTip(0)}\nLarge file on the network: its thumbnail "
+                                       "appears once you select it" if "thumbnail appears" not in item.toolTip(0)
+                                    else item.toolTip(0))
+            except RuntimeError:
+                pass  # the row was deleted by a redraw
 
     def _on_thumb_ready(self, path: str, image) -> None:
         self._thumb_pending.discard(path)
+        if path == self._bg_current:
+            self._bg_current = None
         self._thumbs_loaded += 1
         if image.isNull():
             self._thumb_cache[path] = False
@@ -2832,6 +3004,16 @@ def run_selftest(window: MainWindow) -> None:
     assert window._images_btn is not None and window._images_sens.currentText() == "Normal"
     assert window._videos_btn is not None and window._videos_sens.currentText() == "Normal"
     assert thumbs.has_thumbnail("a.png") and not thumbs.has_thumbnail("a.txt"), "thumbnail types"
+    # "Add network folder..." resolves an address to a real folder and adds it once.
+    _real_get = QInputDialog.getText
+    QInputDialog.getText = staticmethod(lambda *a, **k: (testdata, True))
+    try:
+        n_before = window._folder_list.count()
+        window._on_add_network_folder()
+        window._on_add_network_folder()
+        assert window._folder_list.count() == n_before + 1, "a network/mounted folder is added once"
+    finally:
+        QInputDialog.getText = _real_get
     # Similar-3D-models review window: groups live, copies tickable, mirror pairs not.
     import models as _models
     from models_dialog import ModelsDialog
