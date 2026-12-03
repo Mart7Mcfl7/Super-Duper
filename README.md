@@ -23,13 +23,25 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 ![Preview panel with the built-in video player](Screenshots/Preview%20panel%20and%20player.png)
 
 ## Install
+
+### Portable app (easiest)
+Download `Super_Duper-<version>-x86_64.AppImage` from the [latest release](https://github.com/Mart7Mcfl7/Super-Duper/releases/latest), then make it executable and run it:
+
+    chmod +x Super_Duper-*-x86_64.AppImage
+    ./Super_Duper-*-x86_64.AppImage
+
+(or in your file manager: Properties, Permissions, "Allow executing file as program", then double-click). It is one file with everything inside: Python, Qt with the audio/video player, and all the optional extras (music, pictures, videos, 3D models), so there is nothing to install. It keeps its settings, Undo log and caches in the same places as the source version, so you can switch between them.
+
+The AppImage is built on Ubuntu 26.04 and needs a Linux system at least that new (glibc 2.43). On an older system, run from source instead. If it does not start, your system may be missing FUSE (`libfuse2` / `fuse3`); `./Super_Duper-*-x86_64.AppImage --appimage-extract-and-run` works without it.
+
+### From source
 Requires Python 3 and a desktop session (the GUI uses PySide6).
 
     git clone https://github.com/Mart7Mcfl7/Super-Duper.git
     cd Super-Duper
     ./run.sh
 
-On the first run `run.sh` offers to create its own `.venv` and install the required packages (`PySide6-Essentials` and `blake3`, pip only, no `sudo`), then starts the app. Answer `n` and it prints the manual commands instead:
+On the first run `run.sh` offers to create its own `.venv` and install the required packages (`PySide6-Essentials`, `PySide6-Addons` for the player, and `blake3`; pip only, no `sudo`), then starts the app. Answer `n` and it prints the manual commands instead:
 
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
@@ -75,6 +87,12 @@ For music, pictures and videos, use **Find music duplicates...**, **Find similar
 ## Tests
 Each module has a self-test: `python cleanup.py`, `export.py`, `hashing.py`,
 `worker.py`, `tracing.py`, `damaged.py`, `audio.py`, `images.py`, `meshpreview.py`, `models.py`, `netfolders.py`, `renderer.py`, `previewcache.py`, `timing.py`, `migrate.py`, `music.py` and `videos.py` (these last need the optional packages), `matching.py <folder>`, and `QT_QPA_PLATFORM=offscreen python gui.py --selftest`.
+`python gui.py --selftest-workers` checks that the music, picture, video and 3D jobs run in separate worker processes (needs the optional packages). Both GUI checks also work on the AppImage, which makes its test files in a temporary folder.
+
+## Building the AppImage
+    packaging/build-appimage.sh
+
+Builds `dist/Super_Duper-<version>-x86_64.AppImage` in its own environment (`packaging/build/`, your `.venv` is not touched) with PyInstaller and a checksum-verified `appimagetool`, then runs both GUI checks on the result. The AppImage runs on systems with the same or a newer glibc than the build machine.
 
 ## Speed on big models and network shares
 Model previews are drawn in a separate process, so drawing never holds up the window, and every finished picture is cached on disk next to the Undo log (`previews-cache.sqlite`, at most 300 MB, redrawn if the file changes), so clicking a file you have seen before, or restarting the app, shows it at once. Thumbnails of 3D models on a network share are drawn in the background, one at a time and only while the app is idle (they pause for two seconds after each click, and during scans and other work), so browsing a NAS is never held up by them; until a big model's thumbnail is ready its row shows a "3D" tile, and selecting the file draws it at once (the preview caches its thumbnail too). Thumbnails for rows you have scrolled past are skipped.
