@@ -1,2 +1,3 @@
 PySide6-Essentials>=6.7
+PySide6-Addons>=6.7  # Qt Multimedia: the built-in audio/video player
 blake3>=1.0

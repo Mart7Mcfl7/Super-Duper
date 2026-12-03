@@ -41,8 +41,8 @@ if [[ ! -x "$PY" ]]; then
     fi
 fi
 
-if ! "$PY" -c "import PySide6, blake3" >/dev/null 2>&1; then
-    say "Required packages are missing from .venv (PySide6, blake3)."
+if ! "$PY" -c "import PySide6, PySide6.QtMultimedia, blake3" >/dev/null 2>&1; then
+    say "Required packages are missing from .venv (PySide6, PySide6-Addons, blake3)."
     if ask "Install them now (pip install -r requirements.txt)?"; then
         "$PY" -m pip install -r "$DIR/requirements.txt" || { say "pip failed (see above). Check your internet connection, then run ./run.sh again."; exit 1; }
     else

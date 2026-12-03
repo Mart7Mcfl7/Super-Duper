@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppImage entry point: start the bundled app, passing any arguments on.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/lib/super-duper/super-duper" "$@"

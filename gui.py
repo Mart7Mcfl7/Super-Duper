@@ -20,6 +20,7 @@ from collections import OrderedDict
 
 try:  # a friendly message instead of a bare traceback when the basics are missing
     import PySide6  # noqa: F401
+    import PySide6.QtMultimedia  # noqa: F401  (PySide6-Addons: the preview player)
     import blake3  # noqa: F401
 except ImportError as _exc:
     sys.exit(
@@ -2600,9 +2601,8 @@ def _wait_for(window: MainWindow, flag_attr: str, timeout_ms: int = 10000) -> No
     timeout.stop()
 
 
-def run_selftest(window: MainWindow) -> None:
-    """Run the GUI selftest assertions. Raises AssertionError on failure."""
-    testdata = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+def run_selftest(window: MainWindow, testdata: str) -> None:
+    """Run the GUI selftest assertions on the files in `testdata`. Raises AssertionError on failure."""
     window._folder_list.addItem(testdata)
     window._scan_done = False
     window._scan_btn.click()
@@ -3132,6 +3132,10 @@ def main() -> int:
     app.setApplicationName("super-duper")
     app.setApplicationDisplayName(WINDOW_TITLE)
 
+    if "--selftest-workers" in sys.argv:
+        import selftest_workers
+        return selftest_workers.run()
+
     if "--selftest" in sys.argv:
         tmpdir = tempfile.mkdtemp()
         try:
@@ -3147,7 +3151,13 @@ def main() -> int:
             assert not probe._include_empty.isChecked(), "include_empty must never be restored"
             probe.close()
             window = MainWindow(settings=QSettings(settings_path, QSettings.IniFormat))
-            run_selftest(window)
+            testdata = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+            if not os.path.isdir(testdata):
+                # The portable app ships no test files: make them, inside tmpdir (removed below).
+                import make_test_data
+                testdata = os.path.join(tmpdir, "testdata")
+                make_test_data.write_tree(testdata)
+            run_selftest(window, testdata)
             print("GUI SELFTEST OK")
             return 0
         finally:
@@ -3167,4 +3177,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Needed in the bundled app: worker processes (music, pictures, videos, 3D) start
+    # the app executable again, and this turns them into workers instead of new windows.
+    import multiprocessing
+    multiprocessing.freeze_support()
     sys.exit(main())

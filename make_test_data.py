@@ -76,6 +76,16 @@ def build_specs() -> list[tuple[str, bytes]]:
     return specs
 
 
+def write_tree(target) -> list[tuple[str, bytes]]:
+    """Write every test file under `target` (also used by the GUI self-test). Returns the specs."""
+    specs = build_specs()
+    for rel, content in specs:
+        path = Path(target) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return specs
+
+
 def print_groups(title: str, groups: dict, note: str = "") -> None:
     print(f"\n=== {title} ===")
     if note:
@@ -99,11 +109,7 @@ def main() -> int:
         print(f"Refusing to run: {target} already exists and is not empty.")
         return 1
 
-    specs = build_specs()
-    for rel, content in specs:
-        path = target / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+    specs = write_tree(target)
 
     total = sum(len(c) for _, c in specs)
     print(f"Created {len(specs)} files ({total / MB:.1f} MB) in {target}")

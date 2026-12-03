@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Super Duper
+Comment=Find duplicate files and clean them up safely (Trash and Undo only)
+Exec=super-duper
+Icon=super-duper
+Terminal=false
+Categories=Utility;FileTools;

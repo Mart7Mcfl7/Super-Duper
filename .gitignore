@@ -5,3 +5,5 @@ testdata/
 expected.txt
 Text File.txt
 *.log
+packaging/build/
+dist/
