@@ -118,6 +118,8 @@ Builds `dist/Super_Duper-<version>-x86_64.AppImage` in its own environment (`pac
 ## Speed on big models and network shares
 Model previews are drawn in a separate process, so drawing never holds up the window, and every finished picture is cached on disk next to the Undo log (`previews-cache.sqlite`, at most 300 MB, redrawn if the file changes), so clicking a file you have seen before, or restarting the app, shows it at once. Thumbnails of 3D models on a network share are drawn in the background, one at a time and only while the app is idle (they pause for two seconds after each click, and during scans and other work), so browsing a NAS is never held up by them; until a big model's thumbnail is ready its row shows a "3D" tile, and selecting the file draws it at once (the preview caches its thumbnail too). Thumbnails for rows you have scrolled past are skipped.
 
+**Verify** reads every candidate file in full to prove it is an exact copy (a quick check of the head, middle and tail rules out most non-copies first), so on a network share its speed is the speed of the link: a router's USB disk over SMB manages about 35 MB/s, which makes multi-GB archives slow. Scan a local copy, or narrow the folders, when that matters.
+
 If something feels slow, run `SUPERDUPER_TIMING=1 ./run.sh`: the app then writes `timing.log` (in the same folder as the Undo log) with the time each preview and thumbnail took to read, draw and appear, whether the cache answered, and every moment the window froze for more than 120 ms. It records file names only, never contents.
 
 ## 3D model previews
