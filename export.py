@@ -39,7 +39,7 @@ def _format_mtime(mtime: float) -> str:
         dt = datetime.fromtimestamp(mtime)
     except (ValueError, OverflowError, OSError):
         dt = datetime.min if mtime < 0 else datetime.max
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return dt.isoformat(sep=" ", timespec="seconds")   # always a 4-digit year
 
 
 def export_csv(groups: list[dict], path: str) -> int:
