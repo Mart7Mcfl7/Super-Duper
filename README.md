@@ -20,7 +20,7 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 ## Install
 
 ### Portable app (easiest)
-There is no prebuilt download at the moment, so either [build the AppImage yourself](#building-the-appimage) or run from source. To start a built AppImage, make it executable and run it:
+Download `Super_Duper-<version>-x86_64.AppImage` from the [latest release](https://github.com/Mart7Mcfl7/Super-Duper/releases/latest), then make it executable and run it:
 
     chmod +x Super_Duper-*-x86_64.AppImage
     ./Super_Duper-*-x86_64.AppImage
@@ -189,3 +189,5 @@ Copyright (C) 2026 Mart7Mcfl7
 Super Duper is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
 
 Versions up to and including v0.1.9-beta were released under the MIT License.
+
+The AppImage also contains third-party software under its own licenses (GPL, LGPL and others). Each release with an AppImage includes a `-sources.tar` file with the matching source code.
