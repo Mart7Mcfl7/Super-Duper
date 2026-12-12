@@ -7,7 +7,6 @@ import os
 from PySide6.QtCore import QSize, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
-    QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
@@ -19,8 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 import images
-from compare_dialog import compare_paths, paths_from_selection
-from music_dialog import _fmt_size
+import util
+from review_base import ReviewDialog
 
 INTRO = (
     "Each group is the same picture saved more than once: resized, re-saved or "
@@ -35,7 +34,7 @@ INTRO = (
 THUMB = 96
 
 
-class ImagesDialog(QDialog):
+class ImagesDialog(ReviewDialog):
     """Lists near-duplicate picture groups; the caller trashes selected_paths() on accept."""
 
     def __init__(self, groups: list, parent=None) -> None:
@@ -105,7 +104,7 @@ class ImagesDialog(QDialog):
                 child = QTreeWidgetItem([
                     ("★ " if star else "") + f["name"],
                     f"{1 - f['bits'] / images.HASH_BITS:.0%}",
-                    f"{f['width']} x {f['height']}", _fmt_size(f["size"]), f["folder"],
+                    f"{f['width']} x {f['height']}", util.format_size(f["size"]), f["folder"],
                 ])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)           # nothing is selected for the user
@@ -142,37 +141,6 @@ class ImagesDialog(QDialog):
             img = reader.read()
             if not img.isNull():
                 item.setIcon(0, QIcon(QPixmap.fromImage(img)))
-
-    def _children(self):
-        for i in range(self._tree.topLevelItemCount()):
-            top = self._tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                yield top.child(j)
-
-    def _select_non_keepers(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked if child.data(1, Qt.UserRole) else Qt.Checked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def _clear(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def selected_paths(self) -> set:
-        return {c.data(0, Qt.UserRole) for c in self._children() if c.checkState(0) == Qt.Checked}
-
-    def _update_buttons(self) -> None:
-        n = len(self.selected_paths())
-        self._trash_btn.setEnabled(n > 0)
-        self._trash_btn.setText(f"Move selected to Trash ({n})..." if n else "Move selected to Trash...")
-
-    def _compare_selected(self) -> None:
-        compare_paths(self, paths_from_selection(self._tree, Qt.UserRole))
 
     def _on_double_click(self, item, column) -> None:
         path = item.data(0, Qt.UserRole)

@@ -110,6 +110,12 @@ class RenderService:
         self._ready.clear()
         self._broken = True
         if pool is not None:
+            # wait=False on purpose: a render mid-job on a big mesh can hold the worker
+            # for up to about a second (measured: a 240k-triangle model draws a 640 px
+            # preview in ~0.5 s), and the window closing should not wait for that.
+            # cancel_futures drops everything still queued; the worker finishes its
+            # current job and exits on its own, so the exit delay is bounded by one
+            # job - acceptable.
             pool.shutdown(wait=False, cancel_futures=True)
         if self._cache is not None:
             try:
@@ -172,26 +178,56 @@ class RenderService:
 _services: dict[str, RenderService] = {}
 _cache_path: str | None = None
 _processes = True
+# service() is FIRST called from pool threads (thumbs.py, preview_panel.py), so the dict
+# needs a lock: without it two threads could each create a service and orphan one of the
+# two drawing processes. configure()/shutdown() are guarded by the same lock.
+_services_lock = threading.Lock()
+# shutdown() is TERMINAL and idempotent: a draw that is still running when the window
+# closes must not respawn a service (and its process) mid-exit. configure() re-opens the
+# factory (a second window starts a fresh app life). Late callers get one process-less,
+# cache-less service so their in-flight render can still finish in-thread.
+_shut_down = False
+_retired: RenderService | None = None
 
 
 def configure(cache_path: str | None, use_processes: bool = True) -> None:
-    """Called once by the app: where the disk cache lives, and whether to draw in a separate process."""
-    global _cache_path, _processes
+    """Called once by the app: where the disk cache lives, and whether to draw in a separate process.
+
+    Re-opens the service factory after a shutdown()."""
+    global _cache_path, _processes, _shut_down, _retired
     _cache_path, _processes = cache_path, use_processes
+    with _services_lock:
+        _shut_down, _retired = False, None
 
 
 def service(kind: str) -> RenderService:
     """The service for "thumb" (list thumbnails) or "preview" (the large picture); one process each,
-    so a big preview is never queued behind a row of thumbnails."""
-    if kind not in _services:
-        _services[kind] = RenderService(kind, _cache_path, _processes)
-    return _services[kind]
+    so a big preview is never queued behind a row of thumbnails.
+
+    Safe to call from any thread. After shutdown() it hands out one retired service
+    (no process, no cache) instead of respawning: a late render still works, in-thread.
+    """
+    global _retired
+    with _services_lock:
+        if _shut_down:
+            if _retired is None:
+                _retired = RenderService(kind, None, use_process=False)
+            return _retired
+        if kind not in _services:
+            _services[kind] = RenderService(kind, _cache_path, _processes)
+        return _services[kind]
 
 
 def shutdown() -> None:
-    for svc in list(_services.values()):
+    """Stop every service. Terminal and idempotent: calling it again - or letting a task
+    that is still finishing call service() - starts nothing new until configure() runs."""
+    global _shut_down, _retired
+    with _services_lock:
+        _shut_down, _retired = True, None
+        services = list(_services.values())
+        _services.clear()
+    for svc in services:
         svc.shutdown()
-    _services.clear()
 
 
 def is_big_network_model(path: str) -> bool:
@@ -230,7 +266,20 @@ if __name__ == "__main__":
         write_cube(model)
         # 1) in-thread, with a disk cache: the first call draws, the second is answered by the cache
         configure(os.path.join(td, "c", "previews.sqlite"), use_processes=False)
-        svc = service("thumb")
+        # service() is first called from pool threads: 8 threads racing to CREATE the
+        # service must all get the SAME one (one would orphan its drawing process).
+        seen: list = []
+
+        def _grab() -> None:
+            seen.append(service("thumb"))
+
+        racers = [threading.Thread(target=_grab) for _ in range(8)]
+        for racer in racers:
+            racer.start()
+        for racer in racers:
+            racer.join()
+        assert len(seen) == 8 and all(s is seen[0] for s in seen), "service() raced: two services"
+        svc = seen[0]
         first = svc.render(model, 96, meshpreview.THUMB_BUDGET)
         assert first and first[2] == "thread" and "12 triangles" in first[1], first
         assert QImage.fromData(first[0], "PNG").width() == 96, "a real 96 px picture"
@@ -266,6 +315,14 @@ if __name__ == "__main__":
         back = svc.render(model, 160, 100)
         assert back and back[2] == "thread", back
         shutdown()
+        # 4) shutdown is terminal and idempotent: a second call does nothing, and a
+        #    service() call from a task still finishing gets the retired service (it
+        #    draws in-thread) instead of respawning a process mid-exit.
+        shutdown()
+        late = service("thumb")
+        assert late is service("preview"), "one retired service for late callers"
+        out = late.render(model, 96, meshpreview.THUMB_BUDGET)
+        assert out and out[2] == "thread", out
     finally:
         shutdown()
         shutil.rmtree(td, ignore_errors=True)

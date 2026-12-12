@@ -12,26 +12,20 @@ Needs the optional packages av, numpy, mutagen (requirements-audio.txt).
 
 from __future__ import annotations
 
-import multiprocessing
 import os
 import threading
-from concurrent.futures import ProcessPoolExecutor
 from typing import Callable, Optional
 
-import numpy as np
-
 import audio
+import poolrun
 from audiocache import AudioCache
+from grouping import UnionFind
+from util import default_workers
 
 # Sensitivity presets: minimum sound-similarity score (1.0 = identical sound).
 # Re-encodes of one track score 0.93+; unrelated tracks stay below 0.25.
 SENSITIVITY = {"Strict": 0.80, "Normal": 0.70, "Loose": 0.55}
 DEFAULT_SENSITIVITY = "Normal"
-
-
-def default_workers() -> int:
-    """Worker processes for fingerprinting (0 = run in this process)."""
-    return min(max((os.cpu_count() or 2) // 2, 2), 12)
 
 
 def compute_one(path: str) -> tuple:
@@ -51,13 +45,6 @@ def compute_one(path: str) -> tuple:
         return path, info, b"", str(exc) or type(exc).__name__
 
 
-def _find(parent: dict, x):
-    while parent[x] != x:
-        parent[x] = parent[parent[x]]
-        x = parent[x]
-    return x
-
-
 def find_music_duplicates(
     entries,
     cache_path: Optional[str] = None,
@@ -75,6 +62,7 @@ def find_music_duplicates(
     the space the extra copies take. Returns [] if cancelled.
     """
     import fingerprint
+    import numpy as np                      # lazy: the optional extras, at the point of use
 
     def report(phase: str, done: int, total: int) -> None:
         if progress_cb is not None:
@@ -117,47 +105,29 @@ def find_music_duplicates(
                     todo.append(e)
                 else:
                     info_of[e.path], chroma_of[e.path] = row["info"], row["chroma"]
-            total = len(todo)
-            report("Fingerprinting", 0, total)
+            if cache:
+                cache.prune(e.path for e in files)   # rows of deleted files go; one table pass
 
             def store(results: list) -> None:
-                if cache and results:
+                if cache:
                     cache.put_many(
                         (p, by_path[p].size, by_path[p].mtime, fingerprint.VERSION, info,
                          chroma if chroma else None)
                         for p, info, chroma, _err in results
                     )
 
-            batch, done = [], 0
-
             def accept(result: tuple) -> None:
-                nonlocal done
                 path, info, chroma, _err = result
                 info_of[path] = info
-                chroma_of[path] = np.frombuffer(chroma, dtype=np.uint8).reshape(-1, 12) if chroma else None
-                batch.append(result)
-                done += 1
-                if done % 25 == 0 or done == total:
-                    report("Fingerprinting", done, total)
-                if len(batch) >= 200:
-                    store(batch[:])
-                    batch.clear()
+                chroma_of[path] = (np.frombuffer(chroma, dtype=np.uint8).reshape(-1, 12)
+                                   if chroma else None)
 
-            if workers and total > 8:
-                ctx = multiprocessing.get_context("spawn")
-                with ProcessPoolExecutor(workers, mp_context=ctx) as pool:
-                    for result in pool.map(compute_one, [e.path for e in todo], chunksize=4):
-                        accept(result)
-                        if cancelled():
-                            pool.shutdown(wait=True, cancel_futures=True)
-                            break
-            else:
-                for e in todo:
-                    accept(compute_one(e.path))
-                    if cancelled():
-                        break
-            store(batch)
-            if cancelled():
+            if poolrun.run(
+                [e.path for e in todo], compute_one, accept, store,
+                workers=workers, chunksize=4, pool_min=8,
+                batch_size=200, report_every=25,
+                phase="Fingerprinting", report=report, cancel_flag=cancel_flag,
+            ):
                 return []
         # 3. match
         order = [e for e in reps if e.path in chroma_of or e.path in info_of]
@@ -176,17 +146,15 @@ def find_music_duplicates(
             cache.close()
 
     # 4. merge into groups
-    parent = {e.path: e.path for e in reps}
+    uf = UnionFind(e.path for e in reps)
     scores: dict[str, list] = {}
     for i, j, score in edges:
-        a, b = _find(parent, order[i].path), _find(parent, order[j].path)
-        if a != b:
-            parent[a] = b
+        uf.union(order[i].path, order[j].path)
     for i, j, score in edges:
-        scores.setdefault(_find(parent, order[i].path), []).append(score)
+        scores.setdefault(uf.find(order[i].path), []).append(score)
     components: dict[str, list] = {}
     for e in reps:
-        components.setdefault(_find(parent, e.path), []).append(e)
+        components.setdefault(uf.find(e.path), []).append(e)
 
     groups = []
     for root, reps_in in components.items():
@@ -247,9 +215,8 @@ if __name__ == "__main__":
         b2 = put("lib5", "B song.m4a", B, "m4a", 96)
         c1 = put("lib1", "C alone.mp3", C)
         d1 = put("lib1", "D same length different tune.mp3", D)
-        mix = np_concat = None
         import numpy as _np
-        mix = put("sets", "DJ mix.mp3", _np.concatenate([A[: 44100 * 30], audiotest.synth_melody(77, 170)]))
+        put("sets", "DJ mix.mp3", _np.concatenate([A[: 44100 * 30], audiotest.synth_melody(77, 170)]))
         fillers = [put("filler", f"f{i}.mp3", audiotest.synth_melody(100 + i, 22)) for i in range(10)]
         (tmp_cache := os.path.join(tmp, "cache", "audio.sqlite"))
 
@@ -292,8 +259,12 @@ if __name__ == "__main__":
         find_music_duplicates(entries2, cache_path=tmp_cache, workers=0)
         compute_one = real
         assert calls == ["B song.mp3"], calls
-        # stricter threshold keeps clear matches; an impossible one drops them
-        assert find_music_duplicates(entries, workers=0, threshold=0.999)[0]["kind"] in ("exact",) or True
+        # a stricter threshold keeps the clear matches and drops the weak ones:
+        # at 0.999 the 0.9999 re-encode tune survives while the ~0.95 m4a pair
+        # is gone; an impossible one (scores are <= 1) leaves only the exact pair
+        strict = find_music_duplicates(entries, workers=0, threshold=0.999)
+        assert len(strict) == 1 and strict[0]["kind"] == "tune", [(g["kind"], name(g)) for g in strict]
+        assert strict[0]["score"] >= 0.999 and name(strict[0]) == name(ga), strict[0]["score"]
         assert len(find_music_duplicates(entries, workers=0, threshold=1.01)) == 1      # only the exact pair remains
         # cancel
         flag = threading.Event()

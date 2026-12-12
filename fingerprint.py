@@ -15,6 +15,13 @@ so a library of tens of thousands of tracks is never compared pair by pair.
 
 This identifies the same RECORDING, not the same song: covers and different
 mixes give different fingerprints, and that is intended.
+
+Tracks shorter than MIN_SECONDS (20 s) never reach fingerprint matching at
+all (find_matches filters them out before the coarse pass): 20 s is 80 chroma
+frames, and even the largest tolerated time shift (MAX_LAG = 16 frames) then
+leaves 64 overlapping frames - well above similarity()'s 40-frame floor. A
+shorter track cannot line up even at zero shift with enough frames left, so
+comparing it would only cost time.
 """
 
 from __future__ import annotations
@@ -174,10 +181,18 @@ def find_matches(
     items: dicts with "duration" (seconds) and "chroma" (uint8 array). Only
     tracks whose lengths agree (3 s or 3 %) are compared, which both speeds
     the search up and keeps a long DJ mix from matching its own first track.
+
+    Two thresholds, coupled on purpose: `coarse_threshold` gates the cheap
+    whole-track summary, `threshold` the fine per-frame alignment. music.py's
+    loosest preset passes threshold=0.55 (its "Loose" sensitivity) while
+    leaving coarse_threshold at its 0.55 default, so the cheap filter is
+    never stricter than the final criterion: at "Loose" every pair the fine
+    matcher could accept survives the coarse pass. Raising one without the
+    other re-couples them.
     """
     usable = [k for k, it in enumerate(items)
               if it.get("chroma") is not None and len(it["chroma"]) >= 40
-              and it.get("duration", 0) >= MIN_SECONDS]
+              and it.get("duration", 0) >= MIN_SECONDS]   # short tracks can never line up (docstring)
     order = sorted(usable, key=lambda k: items[k]["duration"])
     durations = [items[k]["duration"] for k in order]
     coarse = np.stack([coarse_vector(items[k]["chroma"]) for k in order]) if order else np.zeros((0, 1))
@@ -198,3 +213,57 @@ def find_matches(
     if progress_cb is not None:
         progress_cb(len(order), len(order))
     return edges
+
+
+if __name__ == "__main__":
+    import os
+    import shutil
+    import tempfile
+
+    import audio  # for audio_support() only: the extras gate below
+
+    ok, missing = audio.audio_support()
+    assert ok, f"audio extras missing: {missing} ({audio.INSTALL_HINT})"
+    import numpy as np
+
+    import audiotest
+
+    td = os.path.realpath(tempfile.mkdtemp())
+    try:
+        tune = audiotest.synth_melody(5, 30)      # 30 s: over MIN_SECONDS
+        other = audiotest.synth_melody(6, 30)
+        short = audiotest.synth_melody(5, 10)     # same tune, under MIN_SECONDS
+        a = audiotest.make(os.path.join(td, "a.mp3"), tune, kind="mp3", kbps=192)
+        b = audiotest.make(os.path.join(td, "b.mp3"), tune, kind="mp3", kbps=128)
+        c = audiotest.make(os.path.join(td, "c.mp3"), other, kind="mp3", kbps=192)
+        s = audiotest.make(os.path.join(td, "s.mp3"), short, kind="mp3", kbps=192)
+
+        fa, fb, fc = fingerprint(a), fingerprint(b), fingerprint(c)
+        assert fa.dtype == np.uint8 and fa.shape[1] == 12, (fa.dtype, fa.shape)
+        # same tune, different encoding: high; different tune: low
+        assert similarity(fa, fb) > 0.8, similarity(fa, fb)
+        assert similarity(fa, fc) < 0.5, similarity(fa, fc)
+        # the coarse summary must not drop what the fine matcher would accept
+        assert float(coarse_vector(fa) @ coarse_vector(fb)) > 0.55
+        # duration window: 3 s or 3 %, whichever is bigger
+        assert duration_tolerance(10.0) == 3.0 and duration_tolerance(300.0) == 9.0
+
+        items = []
+        for p in (a, b, c, s):
+            chroma, seconds = analyse(p)
+            items.append({"duration": seconds, "chroma": chroma})
+        edges = find_matches(items, threshold=0.8)
+        pairs = {(i, j) for i, j, _s in edges}
+        assert all(i < j for i, j, _s in edges), edges
+        assert (0, 1) in pairs, pairs             # the re-encode pair matches
+        assert (0, 2) not in pairs, pairs         # an unrelated tune does not
+        assert not any(3 in (i, j) for i, j in pairs), pairs   # the 10 s track never participates
+        assert all(_s >= 0.8 for _i, _j, _s in edges), edges
+
+        # a pre-set cancel flag stops the search before any pair is compared
+        flag = threading.Event()
+        flag.set()
+        assert find_matches(items, threshold=0.8, cancel_flag=flag) == []
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    print("fingerprint self-test OK")

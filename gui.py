@@ -33,6 +33,7 @@ from PySide6.QtCore import (
     Qt,
     QEventLoop,
     QFile,
+    QObject,
     QSize,
     QThreadPool,
     QSettings,
@@ -70,13 +71,15 @@ from PySide6.QtWidgets import (
 
 import audio
 import cleanup
-import export
 import meshpreview
 import netfolders
 import renderer
 import thumbs
 import timing
 import tracing
+# format_size comes from util.py; the name stays importable from gui because
+# the selftest (and nothing else) asserts on it.
+from util import format_size
 from damaged_dialog import DamagedDialog
 from compare_dialog import compare_paths
 from images_dialog import ImagesDialog
@@ -86,8 +89,8 @@ from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from videos_dialog import VideosDialog
 from worker import (
-    DamagedWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker, TraceWorker, TrashWorker,
-    ModelWorker, VideoWorker,
+    DamagedWorker, ExportWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker,
+    TraceWorker, TrashWorker, ModelWorker, UndoWorker, VideoWorker,
 )
 
 WINDOW_TITLE = "Super Duper"
@@ -102,6 +105,11 @@ MAX_DISPLAY_GROUPS = 2000
 # last click or other work before starting the next one, so previews and scans come first.
 BACKGROUND_TICK_MS = 700
 BACKGROUND_IDLE_SECONDS = 2.0
+
+# Thumbnail cache: at most this many entries. A cache hit promotes the entry
+# to the newest end (LRU), so eviction drops the LEAST recently used - the
+# old FIFO eviction threw away the thumbnails every visible row was using.
+THUMB_CACHE_MAX = 800
 
 
 # Extensions that run something when "opened" (scripts, installers, launchers).
@@ -128,72 +136,194 @@ def looks_like_program(path: str) -> bool:
     return head.startswith((b"\x7fELF", b"#!", b"MZ"))
 
 
-def format_size(n: int) -> str:
-    """Format a byte count: "0 B", "1.5 KB", "6.0 MB", "2.3 GB"."""
-    if n < 1024:
-        return f"{n} B"
-    units = ["KB", "MB", "GB", "TB"]
-    u = -1
-    v = float(n)
-    while v >= 1024 and u < len(units) - 1:
-        v /= 1024.0
-        u += 1
-    return f"{v:.1f} {units[u]}"
-
-
 def format_mtime(ts: float) -> str:
     """Format a timestamp as "YYYY-MM-DD HH:MM" local time."""
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
-def make_fake_groups() -> list[dict]:
-    """Return 5 fake duplicate groups with realistic names, folders and mtimes."""
-    now = time.time()
-    day = 86400.0
-    return [
-        {
-            "title": "report.pdf",
-            "size": 80 * 1024,
-            "files": [
-                {"name": "report.pdf", "size": 80 * 1024, "folder": "reports/kappa", "mtime": now - 3 * day},
-                {"name": "report (1).pdf", "size": 80 * 1024, "folder": "reports/lambda", "mtime": now - 2 * day},
-                {"name": "Copy of report.pdf", "size": 80 * 1024, "folder": "reports", "mtime": now - 1 * day},
-                {"name": "report - Copy.pdf", "size": 80 * 1024, "folder": "reports/mu/nu", "mtime": now - 5 * day},
-            ],
-        },
-        {
-            "title": "big_file.bin",
-            "size": 6 * 1024 * 1024,
-            "files": [
-                {"name": "big_file.bin", "size": 6 * 1024 * 1024, "folder": "docs/xi/found", "mtime": now - 10 * day},
-                {"name": "big_file.bin", "size": 6 * 1024 * 1024, "folder": "media/backup", "mtime": now - 7 * day},
-            ],
-        },
-        {
-            "title": "dup_a.txt",
-            "size": 51200,
-            "files": [
-                {"name": "dup_a.txt", "size": 51200, "folder": "docs/alpha", "mtime": now - 2 * day},
-                {"name": "dup_a.txt", "size": 51200, "folder": "docs/beta/gamma", "mtime": now - 4 * day},
-            ],
-        },
-        {
-            "title": "empty.txt",
-            "size": 0,
-            "files": [
-                {"name": "empty.txt", "size": 0, "folder": "docs/alpha", "mtime": now - 6 * day},
-                {"name": "empty.txt", "size": 0, "folder": "media/eta", "mtime": now - 8 * day},
-            ],
-        },
-        {
-            "title": "large_pair.bin",
-            "size": 153600,
-            "files": [
-                {"name": "large_pair.bin", "size": 153600, "folder": "media/eta", "mtime": now - 5 * day},
-                {"name": "large_pair.bin", "size": 153600, "folder": "media/theta/iota", "mtime": now - 9 * day},
-            ],
-        },
-    ]
+def _thumb_absent_note(reason: str) -> str:
+    """The tooltip wording for an absent thumbnail, by WHY it is absent.
+
+    thumbs.py reports the reason (TOO_BIG / TOO_BIG_FILE / BROKEN): a file
+    that is merely too big to bother with must not read as "damaged".
+    """
+    if reason == thumbs.TOO_BIG:
+        return "Too large to draw a thumbnail (the file itself is fine)"
+    if reason == thumbs.TOO_BIG_FILE:
+        return "File too large to draw a thumbnail (the file itself is fine)"
+    return "Cannot be opened as an image - it may be damaged"
+
+
+class JobRunner(QObject):
+    """Owns ONE background job: its thread, worker, signal wiring, cancel and retirement.
+
+    Every "Find X" feature used to repeat the same five-method ritual (a
+    start method that built a thread + worker and connected four signals, a
+    _cleanup_X that tore it down, an _on_X_failed, an _on_X_finished and a
+    progress method), plus a slice of _on_cancel, _is_busy and closeEvent
+    each. A feature is one config here plus its finished handler:
+
+        self._music_job = JobRunner(
+            self, progress="phased", on_finish=self._music_finished,
+            on_retire=self._after_find_job, fail_title="Music search failed",
+        )
+        ...
+        self._music_job.start(lambda: MusicWorker(...), status="Looking...")
+
+    progress:   "counted" (done, total, path), "phased" (phase, done, total),
+                "scan" (files_found, current_dir), or None for a job whose
+                worker has no progress signal (UndoWorker / ExportWorker).
+    status:     format string for the counted/scan progress label, e.g.
+                "Verifying... {done}/{total} files".
+    done_flag:  MainWindow attribute set False on start and True on retire -
+                the GUI selftest waits on these with _wait_for. None = none.
+    on_finish:  called with the finished payload AFTER the job retired and
+                the UI went idle, so handlers always see an idle window.
+    on_fail:    called after retirement, before the error dialog.
+    on_retire:  called after retirement on BOTH the finished and failed
+                paths (the old _cleanup_X buttons-restoring tail).
+    """
+
+    def __init__(
+        self,
+        window: "MainWindow",
+        *,
+        progress: str | None,
+        status: str = "",
+        done_flag: str | None = None,
+        on_finish=None,
+        on_fail=None,
+        on_retire=None,
+        fail_title: str = "Job failed",
+    ) -> None:
+        super().__init__(window)  # parented to the window: lives as long as it
+        self._window = window
+        self._progress_kind = progress
+        self._status = status
+        self._done_flag = done_flag
+        self._on_finish = on_finish
+        self._on_fail = on_fail
+        self._on_retire = on_retire
+        self._fail_title = fail_title
+        self._thread: QThread | None = None
+        self._worker = None
+        self._retired: list = []
+
+    @property
+    def running(self) -> bool:
+        """True while this job's thread exists (busy, or winding down)."""
+        return self._thread is not None
+
+    def start(self, make_worker, *, status: str | None = None,
+              total: int | None = None) -> None:
+        """Build the worker, wire it into a fresh thread and run it.
+
+        make_worker is a zero-arg callable, run synchronously HERE: it must
+        return a worker with run(), cancel(), finished and failed (a
+        worker.BaseWorker; progress is optional).
+        total=None shows the indeterminate (busy) progress bar; a number
+        primes a deterministic one.
+        """
+        self._thread = QThread(self._window)
+        self._worker = make_worker()
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        progress_signal = getattr(self._worker, "progress", None)
+        if progress_signal is not None:
+            progress_signal.connect(self._on_progress)
+        self._worker.finished.connect(self._on_finished)
+        self._worker.failed.connect(self._on_failed)
+        if self._done_flag is not None:
+            setattr(self._window, self._done_flag, False)
+        self._window._set_busy_ui(True)
+        if status is not None:
+            self._window._status_label.setText(status)
+        self._window._progress.setMaximum(0 if total is None else total)
+        self._window._progress.setValue(0)
+        self._thread.start()
+
+    def cancel(self) -> None:
+        """Ask the running job to stop (its run still emits finished)."""
+        if self._worker is not None:
+            self._worker.cancel()
+
+    def _on_progress(self, *args) -> None:
+        """Route a worker progress signal to the progress bar and status label."""
+        window = self._window
+        kind = self._progress_kind
+        if kind == "counted":
+            done, total, _path = args
+            window._progress.setMaximum(total)
+            window._progress.setValue(done)
+            window._status_label.setText(self._status.format(done=done, total=total))
+        elif kind == "phased":
+            phase, done, total = args
+            window._progress.setMaximum(max(total, 1))
+            window._progress.setValue(min(done, max(total, 1)))
+            window._status_label.setText(f"{phase}... {done}/{total}")
+        elif kind == "scan":
+            files_found, _current_dir = args
+            window._status_label.setText(self._status.format(files=files_found))
+
+    def _on_finished(self, payload) -> None:
+        self.retire()
+        if self._on_finish is not None:
+            self._on_finish(payload)
+
+    def _on_failed(self, message: str, tb: str) -> None:
+        self.retire()
+        if self._on_fail is not None:
+            self._on_fail()
+        self._window._show_error(self._fail_title, message, tb)
+
+    def retire(self) -> None:
+        """Tear down the finished/failed job: done flag, idle UI, thread retirement.
+
+        Dropping the last Python reference (or calling deleteLater) while the
+        thread is still winding down destroys it mid-run and aborts the
+        program ("QThread: Destroyed while thread is still running"). So the
+        pair is kept in _retired until the thread reports finished, then
+        released.
+        """
+        if self._done_flag is not None:
+            setattr(self._window, self._done_flag, True)
+        self._window._set_busy_ui(False)
+        thread = self._thread
+        worker = self._worker
+        self._thread = None
+        self._worker = None
+        if thread is not None:
+            self._retired.append((thread, worker))
+            thread.finished.connect(self._reap)
+            thread.quit()
+        if self._on_retire is not None:
+            self._on_retire()
+
+    def _reap(self) -> None:
+        """Release every retired thread of this job that has really finished."""
+        alive = []
+        for thread, worker in self._retired:
+            if thread.isFinished():
+                thread.deleteLater()  # a thread is parented to the window
+                # worker: last reference dropped here, on the main thread,
+                # after its own thread has stopped, so it is safe to destroy.
+            else:
+                alive.append((thread, worker))
+        self._retired = alive
+
+    def shutdown(self) -> None:
+        """Cancel the job and wait for its thread (closeEvent)."""
+        if self._thread is not None:
+            worker = self._worker
+            if worker is not None:
+                worker.cancel()
+            self._thread.quit()
+            self._thread.wait()
+            if worker is not None:
+                worker.deleteLater()
+            self._thread.deleteLater()
+            self._thread = None
+            self._worker = None
 
 
 class MainWindow(QMainWindow):
@@ -212,27 +342,20 @@ class MainWindow(QMainWindow):
         )
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(*WINDOW_SIZE)
-        self._thread: QThread | None = None
-        self._worker: ScanWorker | None = None
+        # The three *_done flags are read by the GUI selftest (_wait_for);
+        # every other job's completion flag was write-only and is gone.
         self._scan_done = False
-        self._hash_thread: QThread | None = None
-        self._hash_worker: HashWorker | None = None
         self._verify_done = False
+        self._trash_done = False
         self._groups: list[dict] = []
-        self._retired: list = []
         self._cancel_requested = False
         self._last_export_folder = ""
         self._verified = False
-        self._trash_thread: QThread | None = None
-        self._trash_worker: TrashWorker | None = None
-        self._trash_done = False
         self._trash_fn = self._default_trash_fn
-        self._last_trash_result = None
         self._scan_roots: list[str] = []
-        self._thumb_cache: "OrderedDict[str, object]" = OrderedDict()  # path -> QPixmap | False
+        self._thumb_cache: "OrderedDict[str, object]" = OrderedDict()  # path -> QPixmap | reason str
         self._thumb_items: dict[str, list] = {}
         self._thumb_pending: set[str] = set()
-        self._thumbs_loaded = 0
         self._thumb_pool = QThreadPool(self)
         self._thumb_pool.setMaxThreadCount(2)  # gentle on spinning / NTFS drives
         self._thumb_emitter = thumbs.ThumbEmitter(self)
@@ -279,32 +402,20 @@ class MainWindow(QMainWindow):
         painter.setFont(font)
         painter.drawText(self._thumb_deferred.rect(), Qt.AlignCenter, "3D")
         painter.end()
-        self._damaged_thread: QThread | None = None
-        self._damaged_worker: DamagedWorker | None = None
-        self._damaged_done = False
         self._damaged_roots: list[str] = []
-        self._music_thread: QThread | None = None
-        self._music_worker: MusicWorker | None = None
-        self._images_thread: QThread | None = None
-        self._images_worker: ImageWorker | None = None
-        self._images_done = False
         self._images_roots: list[str] = []
-        self._videos_thread: QThread | None = None
-        self._videos_worker: VideoWorker | None = None
-        self._videos_done = False
         self._videos_roots: list[str] = []
-        self._models_thread: QThread | None = None
-        self._models_worker: ModelWorker | None = None
-        self._models_done = False
         self._models_roots: list[str] = []
-        self._music_done = False
         self._music_roots: list[str] = []
         self._safe_files: set[str] = set()
         self._safe_dirs: set[str] = set()
-        self._trace_thread: QThread | None = None
-        self._trace_worker: TraceWorker | None = None
-        self._trace_done = False
         self._trace_safe_delete = False
+        # The undo log's parsed entries, cached until the log changes (a trash
+        # or an undo); see _pending_undo_entries.
+        self._undo_entries_cache: list | None = None
+        # done_noun of the pending dialog-trash ("music files", "pictures",
+        # ...); its finished handler needs it for the status line.
+        self._plan_trash_noun = ""
         self._log_path = os.path.join(
             QStandardPaths.writableLocation(QStandardPaths.AppDataLocation),
             "trash-log.txt",
@@ -313,6 +424,72 @@ class MainWindow(QMainWindow):
         timing.set_path(os.path.join(data_dir, "timing.log"))   # only written when SUPERDUPER_TIMING=1
         renderer.configure(os.path.join(data_dir, "previews-cache.sqlite"),
                            use_processes=not os.environ.get("SUPERDUPER_NO_RENDER_PROCESS"))
+        # One JobRunner per background job. A feature is this one config plus
+        # its _on_X / _X_finished handlers - the old five-method ritual
+        # (start / cleanup / failed / finished / progress) per feature is gone.
+        self._scan_job = JobRunner(
+            self, progress="scan", status="Scanning... {files} files",
+            done_flag="_scan_done", on_finish=self._scan_finished,
+            on_fail=self._scan_failed, fail_title="Scan failed",
+        )
+        self._verify_job = JobRunner(
+            self, progress="counted", status="Verifying... {done}/{total} files",
+            done_flag="_verify_done", on_finish=self._verify_finished,
+            on_fail=self._verify_failed, fail_title="Verification failed",
+        )
+        self._trash_job = JobRunner(
+            self, progress="counted", status="Moving to Trash... {done}/{total}",
+            done_flag="_trash_done", on_finish=self._trash_finished,
+            on_fail=self._trash_failed, fail_title="Trash failed",
+        )
+        self._plan_trash_job = JobRunner(
+            self, progress="counted", status="Moving to Trash... {done}/{total}",
+            on_finish=self._plan_trash_finished,
+            on_fail=self._trash_failed, fail_title="Trash failed",
+        )
+        self._trace_job = JobRunner(
+            self, progress="counted", status="Tracing... {done}/{total} files",
+            on_finish=self._trace_finished, on_retire=self._after_find_job,
+            fail_title="Trace failed",
+        )
+        self._damaged_job = JobRunner(
+            self, progress="counted", status="Checking images... {done}/{total}",
+            on_finish=self._damaged_finished, on_retire=self._after_find_job,
+            fail_title="Search failed",
+        )
+        self._music_job = JobRunner(
+            self, progress="phased",
+            on_finish=self._music_finished, on_retire=self._after_find_job,
+            fail_title="Music search failed",
+        )
+        self._images_job = JobRunner(
+            self, progress="phased",
+            on_finish=self._images_finished, on_retire=self._after_find_job,
+            fail_title="Picture search failed",
+        )
+        self._videos_job = JobRunner(
+            self, progress="phased",
+            on_finish=self._videos_finished, on_retire=self._after_find_job,
+            fail_title="Video search failed",
+        )
+        self._models_job = JobRunner(
+            self, progress="phased",
+            on_finish=self._models_finished, on_retire=self._after_find_job,
+            fail_title="3D model search failed",
+        )
+        self._undo_job = JobRunner(
+            self, progress=None,
+            on_finish=self._undo_finished, fail_title="Undo failed",
+        )
+        self._export_job = JobRunner(
+            self, progress=None, done_flag="_export_done",
+            on_finish=self._export_finished, fail_title="Export failed",
+        )
+        self._jobs = (
+            self._scan_job, self._verify_job, self._trash_job, self._plan_trash_job,
+            self._trace_job, self._damaged_job, self._music_job, self._images_job,
+            self._videos_job, self._models_job, self._undo_job, self._export_job,
+        )
         self._start_stall_watch()
         self._build_ui()
         self._load_settings()
@@ -839,98 +1016,58 @@ class MainWindow(QMainWindow):
         self._verify_done = False
         self._verified = False
         self._cancel_requested = False
-        self._set_scanning_ui(True)
-        self._status_label.setText("Scanning... 0 files")
-        self._scan_done = False
-
-        self._thread = QThread(self)
-        self._worker = ScanWorker(
-            roots, mode, case_sensitive, include_empty, skip_hidden, skip_projects
+        self._scan_job.start(
+            lambda: ScanWorker(
+                roots, mode, case_sensitive, include_empty, skip_hidden, skip_projects
+            ),
+            status="Scanning... 0 files",
         )
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
-        self._worker.failed.connect(self._on_failed)
-        self._thread.start()
 
     def _on_cancel(self) -> None:
-        """Request the running scan, verification or trash operation to stop."""
+        """Request the running job (scan, verification, trash, find ...) to stop."""
         self._cancel_requested = True
-        if self._worker is not None:
-            self._worker.cancel()
-        if self._hash_worker is not None:
-            self._hash_worker.cancel()
-        if self._trash_worker is not None:
-            self._trash_worker.cancel()
-        if self._trace_worker is not None:
-            self._trace_worker.cancel()
-        if self._damaged_worker is not None:
-            self._damaged_worker.cancel()
-        if self._music_worker is not None:
-            self._music_worker.cancel()
-        if self._images_worker is not None:
-            self._images_worker.cancel()
-        if self._videos_worker is not None:
-            self._videos_worker.cancel()
-        if self._models_worker is not None:
-            self._models_worker.cancel()
+        for job in self._jobs:
+            job.cancel()
 
-    def _on_progress(self, files_found: int, current_dir: str) -> None:
-        """Update the status label from the worker's progress signal."""
-        self._status_label.setText(f"Scanning... {files_found} files")
-
-    def _on_finished(self, groups: list, total_files: int, skipped: int) -> None:
+    def _scan_finished(self, payload) -> None:
         """Handle a finished scan: re-enable the UI, populate the tree."""
+        groups, total_files, skipped = payload
         self._groups = groups
-        self._cleanup_scan()
         self._populate(groups)
         if self._cancel_requested:
             label = f"Scan cancelled: {total_files} files scanned (partial results)"
         else:
             label = f"Scanned {total_files} files ({skipped} skipped) - candidates only"
         self._verify_btn.setEnabled(len(groups) >= 1)
+        # The job retired before this handler ran, so _set_busy_ui checked
+        # Export against the OLD (empty) group list: re-check it here, as the
+        # old _cleanup_scan did with the already-assigned groups.
+        self._export_btn.setEnabled(len(groups) > 0)
         self._update_trash_ui()
         self._status_label.setText(label)
 
-    def _on_failed(self, message: str) -> None:
-        """Handle a failed scan: re-enable the UI and show the error."""
+    def _scan_failed(self) -> None:
+        """A failed scan leaves no groups (the tree keeps its old rows)."""
         self._groups = []
-        self._cleanup_scan()
-        QMessageBox.critical(self, "Scan failed", message)
+        self._export_btn.setEnabled(False)   # nothing left to export
 
     def _on_verify(self) -> None:
         """Start a content verification of the currently shown groups."""
         if len(self._groups) < 1:
             return
 
-        self._verify_done = False
         self._verified = False
         self._cancel_requested = False
-        self._set_scanning_ui(True)
         total = sum(len(g["files"]) for g in self._groups)
-        self._progress.setMaximum(total)
-        self._progress.setValue(0)
-        self._status_label.setText(f"Verifying... 0/{total} files")
+        self._verify_job.start(
+            lambda: HashWorker(self._groups),
+            status=f"Verifying... 0/{total} files",
+            total=total,
+        )
 
-        self._hash_thread = QThread(self)
-        self._hash_worker = HashWorker(self._groups)
-        self._hash_worker.moveToThread(self._hash_thread)
-        self._hash_thread.started.connect(self._hash_worker.run)
-        self._hash_worker.progress.connect(self._on_verify_progress)
-        self._hash_worker.finished.connect(self._on_verify_finished)
-        self._hash_worker.failed.connect(self._on_verify_failed)
-        self._hash_thread.start()
-
-    def _on_verify_progress(self, done: int, total: int, path: str) -> None:
-        """Update the progress bar and status label from the hash worker."""
-        self._progress.setMaximum(total)
-        self._progress.setValue(done)
-        self._status_label.setText(f"Verifying... {done}/{total} files")
-
-    def _on_verify_finished(self, groups: list, stats: dict, cancelled: bool) -> None:
+    def _verify_finished(self, payload) -> None:
         """Handle a finished verification: re-enable the UI and update the tree."""
-        self._cleanup_hash()
+        groups, stats, cancelled = payload
         if cancelled:
             self._verified = False
             self._verify_btn.setEnabled(len(self._groups) >= 1)
@@ -952,93 +1089,79 @@ class MainWindow(QMainWindow):
         self._update_trash_ui()
         self._status_label.setText(label)
 
-    def _on_verify_failed(self, message: str) -> None:
-        """Handle a failed verification: re-enable the UI and show the error."""
-        self._cleanup_hash()
+    def _verify_failed(self) -> None:
+        """A failed verification: re-enable the UI (the dialog comes from JobRunner)."""
         self._verified = False
         self._verify_btn.setEnabled(len(self._groups) >= 1)
         self._export_btn.setEnabled(len(self._groups) > 0)
         self._update_trash_ui()
-        QMessageBox.critical(self, "Verification failed", message)
 
-    def _retire_thread(self, thread: QThread, worker) -> None:
-        """Ask a worker thread to stop and release it only once it has finished.
+    def _after_find_job(self) -> None:
+        """Restore the buttons a "Find X" job (or the trace) leaves behind.
 
-        Dropping the last Python reference (or calling deleteLater) while the
-        thread is still winding down destroys it mid-run and aborts the program
-        ("QThread: Destroyed while thread is still running"). So the pair is
-        kept here until the thread reports finished, then released.
+        This is the tail the old _cleanup_trace/_cleanup_damaged/... shared;
+        JobRunner calls it as on_retire on BOTH the finished and failed
+        paths, exactly where those cleanups used to run it.
         """
-        self._retired.append((thread, worker))
-        thread.finished.connect(self._reap_threads)
-        thread.quit()
+        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
+        self._update_trash_ui()
 
-    def _reap_threads(self) -> None:
-        """Release every retired thread that has really finished."""
-        alive = []
-        for thread, worker in self._retired:
-            if thread.isFinished():
-                thread.deleteLater()  # a thread is parented to the window
-                # worker: last reference dropped here, on the main thread,
-                # after its own thread has stopped, so it is safe to destroy.
-            else:
-                alive.append((thread, worker))
-        self._retired = alive
+    def _set_busy_ui(self, busy: bool) -> None:
+        """Enable/disable everything a background job owns, and show the bar.
 
-    def _cleanup_hash(self) -> None:
-        """Tear down the hash worker thread after a finished/failed verification."""
-        self._verify_done = True
-        self._set_scanning_ui(False)
-        thread = self._hash_thread
-        worker = self._hash_worker
-        self._hash_thread = None
-        self._hash_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-
-    def _cleanup_scan(self) -> None:
-        """Tear down the worker thread after a finished/failed scan."""
-        self._scan_done = True
-        self._set_scanning_ui(False)
-        thread = self._thread
-        worker = self._worker
-        self._thread = None
-        self._worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-
-    def _set_scanning_ui(self, scanning: bool) -> None:
-        """Disable/enable the scan-related widgets and the progress bar."""
-        self._scan_btn.setEnabled(not scanning)
-        self._add_btn.setEnabled(not scanning)
-        self._net_btn.setEnabled(not scanning)
-        self._remove_btn.setEnabled(not scanning)
-        self._mode_exact.setEnabled(not scanning)
-        self._mode_similar.setEnabled(not scanning)
-        self._mode_content.setEnabled(not scanning)
-        self._case_sensitive.setEnabled(not scanning)
-        self._include_empty.setEnabled(not scanning)
-        self._skip_hidden.setEnabled(not scanning)
-        self._verify_btn.setEnabled(False)
-        self._export_btn.setEnabled(not scanning and len(self._groups) > 0)
-        self._select_btn.setEnabled(not scanning)
-        if scanning:
-            self._trash_btn.setEnabled(False)
-        self._cancel_btn.setEnabled(scanning)
-        if scanning:
-            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn, self._images_btn, self._videos_btn,
-                        self._models_btn):
-                btn.setEnabled(False)
-        if scanning:
+        The old _set_scanning_ui / _set_trashing_ui had drifted apart (the
+        trashing one forgot _net_btn and the keep-folder buttons); every
+        JobRunner goes through this one method now, so they cannot drift
+        again. The state-dependent buttons (Verify / Export / Trash / the
+        trace row) are refined by the callers' refresh methods right after a
+        job retires; enabling them here only guarantees no button can get
+        stuck disabled behind a finished job.
+        """
+        for w in (
+            self._scan_btn, self._add_btn, self._net_btn, self._remove_btn,
+            self._keep_add_btn, self._keep_remove_btn,
+            self._mode_exact, self._mode_similar, self._mode_content,
+            self._case_sensitive, self._include_empty, self._skip_hidden,
+            self._select_btn,
+            self._trace_btn, self._safe_delete_btn, self._safe_add_btn,
+            self._safe_list_btn, self._damaged_btn, self._music_btn,
+            self._images_btn, self._videos_btn, self._models_btn,
+            self._trash_btn,
+        ):
+            w.setEnabled(not busy)
+        self._verify_btn.setEnabled(False)   # the scan/verify handlers re-set it
+        self._export_btn.setEnabled(not busy and bool(self._groups))
+        self._cancel_btn.setEnabled(busy)
+        if busy:
             self._progress.show()
         else:
             self._progress.hide()
             self._progress.setMaximum(0)
             self._progress.setValue(0)
 
+    def _show_error(self, title: str, message: str, tb: str) -> None:
+        """Show a failed job: the message in the box, the traceback in Details.
+
+        An AppImage has no terminal, so a traceback shown nowhere would
+        vanish with the worker thread: it goes into the dialog's Details AND
+        into errors.log next to trash-log.txt, so a failure the user closes
+        unread is still there to be reported.
+        """
+        box = QMessageBox(QMessageBox.Critical, title, message, QMessageBox.Ok, self)
+        box.setDetailedText(tb)
+        box.exec()
+        log_path = os.path.join(os.path.dirname(self._log_path), "errors.log")
+        try:
+            # makedirs: on a fresh install this can be the first write to the
+            # data folder (a failure before any trash run ever logged there).
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S}  {title}\n{tb}\n")
+        except OSError:
+            pass  # the log is a convenience; a read-only data dir must not raise
+
     def closeEvent(self, event) -> None:
-        """Save settings, cancel any running scan or verification and wait for the threads."""
+        """Save settings, cancel every running job and wait for its thread."""
         self._preview.release_media()
         self._save_settings()
         self._bg_queue = []
@@ -1048,29 +1171,8 @@ class MainWindow(QMainWindow):
         self._thumb_pool.clear()
         self._thumb_pool.waitForDone(3000)
         renderer.shutdown()
-        for thread_attr, worker_attr in (
-            ("_thread", "_worker"),
-            ("_hash_thread", "_hash_worker"),
-            ("_trash_thread", "_trash_worker"),
-            ("_trace_thread", "_trace_worker"),
-            ("_damaged_thread", "_damaged_worker"),
-            ("_music_thread", "_music_worker"),
-            ("_images_thread", "_images_worker"),
-            ("_videos_thread", "_videos_worker"),
-            ("_models_thread", "_models_worker"),
-        ):
-            thread = getattr(self, thread_attr)
-            worker = getattr(self, worker_attr)
-            if thread is not None:
-                if worker is not None:
-                    worker.cancel()
-                thread.quit()
-                thread.wait()
-                if worker is not None:
-                    worker.deleteLater()
-                thread.deleteLater()
-                setattr(self, thread_attr, None)
-                setattr(self, worker_attr, None)
+        for job in self._jobs:
+            job.shutdown()
         super().closeEvent(event)
 
     def _populate(
@@ -1156,6 +1258,10 @@ class MainWindow(QMainWindow):
                         is_checked = bool(checked) and full in checked
                         child.setCheckState(0, Qt.Checked if is_checked else Qt.Unchecked)
                     child.setData(0, Qt.UserRole, f["folder"])
+                    # The raw size rides along (UserRole+1) so _selection_stats
+                    # can total the selection in ONE tree walk - the Size column
+                    # shows formatted text, which is not enough.
+                    child.setData(0, Qt.UserRole + 1, f["size"])
                     self._attach_thumbnail(child, full)
                     item.addChild(child)
                 items.append(item)
@@ -1199,22 +1305,18 @@ class MainWindow(QMainWindow):
     # --- trash selection helpers ---
 
     def _is_busy(self) -> bool:
-        """True while a scan, verification or trash operation is running."""
-        return (
-            self._thread is not None
-            or self._hash_thread is not None
-            or self._trash_thread is not None
-            or self._trace_thread is not None
-            or self._damaged_thread is not None
-            or self._music_thread is not None
-            or self._images_thread is not None
-            or self._videos_thread is not None
-            or self._models_thread is not None
-        )
+        """True while any background job's thread exists."""
+        return any(job.running for job in self._jobs)
 
-    def _selected_paths(self) -> set:
-        """Return the set of full paths of checked file rows."""
-        paths = set()
+    def _selection_stats(self) -> tuple[set, int]:
+        """ONE tree walk: the checked paths and their total size in bytes.
+
+        _selected_paths and _selected_size used to walk the whole tree three
+        times per checkbox toggle (_selected_size walked it AGAIN inside
+        _selected_paths); every refresh path now goes through this one walk.
+        """
+        paths: set = set()
+        total = 0
         for i in range(self._tree.topLevelItemCount()):
             top = self._tree.topLevelItem(i)
             for j in range(top.childCount()):
@@ -1224,33 +1326,39 @@ class MainWindow(QMainWindow):
                     name = child.text(0)
                     if folder and name:
                         paths.add(os.path.join(folder, name))
-        return paths
+                        total += child.data(0, Qt.UserRole + 1) or 0
+        return paths, total
+
+    def _selected_paths(self) -> set:
+        """Return the set of full paths of checked file rows."""
+        return self._selection_stats()[0]
 
     def _selected_size(self) -> int:
         """Return the total size of the currently checked files."""
-        selected = self._selected_paths()
-        total = 0
-        for g in self._groups:
-            for f in g.get("files") or []:
-                if os.path.join(f["folder"], f["name"]) in selected:
-                    total += f["size"]
-        return total
+        return self._selection_stats()[1]
 
-    def _refresh_trash_button(self) -> None:
-        """Enable the Trash button only when verified, idle and something is selected."""
-        selected = self._selected_paths()
+    def _refresh_trash_button(self, paths: set | None = None) -> None:
+        """Enable the Trash button only when verified, idle and something is selected.
+
+        `paths` lets a caller that already walked the tree pass its result in
+        instead of walking again.
+        """
+        if paths is None:
+            paths = self._selected_paths()
         self._trash_btn.setEnabled(
-            self._verified and not self._is_busy() and len(selected) > 0
+            self._verified and not self._is_busy() and len(paths) > 0
         )
         self._refresh_undo_button()
-        self._refresh_trace_buttons()
+        self._refresh_trace_buttons(paths)
 
-    def _refresh_trace_buttons(self) -> None:
+    def _refresh_trace_buttons(self, paths: set | None = None) -> None:
         """Enable the trace / safe-delete / safe-list buttons when idle and useful."""
         idle = not self._is_busy()
+        if paths is None:
+            paths = self._selected_paths()
         self._trace_btn.setEnabled(idle and bool(self._groups))
         self._safe_delete_btn.setEnabled(
-            idle and self._verified and len(self._selected_paths()) > 0
+            idle and self._verified and len(paths) > 0
         )
         self._safe_add_btn.setEnabled(idle and bool(self._highlighted_paths()))
         self._safe_list_btn.setEnabled(idle)
@@ -1301,45 +1409,15 @@ class MainWindow(QMainWindow):
         if self._is_busy() or not paths:
             return
         self._trace_safe_delete = safe_delete
-        self._trace_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(len(paths))
-        self._progress.setValue(0)
-        self._status_label.setText(f"Tracing... 0/{len(paths)} files")
-        self._trace_thread = QThread(self)
-        self._trace_worker = TraceWorker(paths, self._scan_roots)
-        self._trace_worker.moveToThread(self._trace_thread)
-        self._trace_thread.started.connect(self._trace_worker.run)
-        self._trace_worker.progress.connect(self._on_trace_progress)
-        self._trace_worker.finished.connect(self._on_trace_finished)
-        self._trace_worker.failed.connect(self._on_trace_failed)
-        self._trace_thread.start()
+        self._trace_job.start(
+            lambda: TraceWorker(paths, self._scan_roots),
+            status=f"Tracing... 0/{len(paths)} files",
+            total=len(paths),
+        )
 
-    def _on_trace_progress(self, done: int, total: int, path: str) -> None:
-        self._progress.setMaximum(total)
-        self._progress.setValue(done)
-        self._status_label.setText(f"Tracing... {done}/{total} files")
-
-    def _cleanup_trace(self) -> None:
-        """Tear down the trace worker thread and restore the idle UI."""
-        self._trace_done = True
-        self._set_scanning_ui(False)
-        thread = self._trace_thread
-        worker = self._trace_worker
-        self._trace_thread = None
-        self._trace_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_trace_failed(self, message: str) -> None:
-        self._cleanup_trace()
-        QMessageBox.critical(self, "Trace failed", message)
-
-    def _on_trace_finished(self, results, notes, cancelled: bool) -> None:
+    def _trace_finished(self, payload) -> None:
+        results, notes, cancelled = payload
         safe_delete = self._trace_safe_delete
-        self._cleanup_trace()
         if cancelled:
             self._status_label.setText("Trace cancelled")
             return
@@ -1409,44 +1487,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
                 return
         self._damaged_roots = roots
-        self._damaged_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(0)  # busy bar until the image count is known
-        self._status_label.setText("Looking for damaged copies... scanning folders")
-        self._damaged_thread = QThread(self)
-        self._damaged_worker = DamagedWorker(
-            roots, self._skip_hidden.isChecked(), self._protect_projects.isChecked()
+        self._damaged_job.start(
+            lambda: DamagedWorker(
+                roots, self._skip_hidden.isChecked(), self._protect_projects.isChecked()
+            ),
+            status="Looking for damaged copies... scanning folders",
         )
-        self._damaged_worker.moveToThread(self._damaged_thread)
-        self._damaged_thread.started.connect(self._damaged_worker.run)
-        self._damaged_worker.progress.connect(self._on_damaged_progress)
-        self._damaged_worker.finished.connect(self._on_damaged_finished)
-        self._damaged_worker.failed.connect(self._on_damaged_failed)
-        self._damaged_thread.start()
 
-    def _on_damaged_progress(self, done: int, total: int, path: str) -> None:
-        self._progress.setMaximum(total)
-        self._progress.setValue(done)
-        self._status_label.setText(f"Checking images... {done}/{total}")
-
-    def _cleanup_damaged(self) -> None:
-        self._damaged_done = True
-        self._set_scanning_ui(False)
-        thread = self._damaged_thread
-        worker = self._damaged_worker
-        self._damaged_thread = None
-        self._damaged_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_damaged_failed(self, message: str) -> None:
-        self._cleanup_damaged()
-        QMessageBox.critical(self, "Search failed", message)
-
-    def _on_damaged_finished(self, findings: list, cancelled: bool) -> None:
-        self._cleanup_damaged()
+    def _damaged_finished(self, payload) -> None:
+        findings, cancelled = payload
         if cancelled:
             self._status_label.setText("Search cancelled")
             return
@@ -1517,27 +1566,38 @@ class MainWindow(QMainWindow):
         )
         if reply != QMessageBox.Yes:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            result = cleanup.execute_trash(
-                groups, plan, self._trash_fn, protection=protection
-            )
-        finally:
-            QApplication.restoreOverrideCursor()
-        log_failed = False
-        try:
-            cleanup.append_log(self._log_path, result["moved"], result.get("destinations"))
-        except OSError:
-            log_failed = True
-        label = (
-            f"Moved {len(result['moved'])} {done_noun} ({format_size(result['bytes_moved'])}) "
-            f"to Trash, {len(result['skipped'])} skipped, {len(result['failed'])} failed"
+        # Threaded like the main Trash button (it used to run
+        # cleanup.execute_trash synchronously behind a wait cursor, which
+        # froze the window on a slow share). The undo log is written INSIDE
+        # the worker, immediately after the moves - see TrashWorker.
+        # _plan_trash_finished needs the done_noun for its status line.
+        self._plan_trash_noun = done_noun
+        self._plan_trash_job.start(
+            lambda: TrashWorker(
+                groups, plan, self._trash_fn, protection=protection,
+                log_path=self._log_path,
+            ),
+            status=f"Moving to Trash... 0/{len(plan)}",
+            total=len(plan),
         )
-        if log_failed:
-            label += " - WARNING: could not write the undo log, Undo is unavailable"
+
+    def _plan_trash_finished(self, payload) -> None:
+        """Report a finished dialog trash (the worker already wrote the undo log)."""
+        result = payload[0]
+        moved = result.get("moved", [])
+        skipped = result.get("skipped", [])
+        failed = result.get("failed", [])
+        label = (
+            f"Moved {len(moved)} {self._plan_trash_noun} "
+            f"({format_size(result['bytes_moved'])}) to Trash, "
+            f"{len(skipped)} skipped, {len(failed)} failed"
+        )
+        if result.get("cancelled", False):
+            label += " (cancelled)"
+        self._undo_entries_cache = None   # the log grew: re-parse on next read
+        self._update_trash_ui()           # the job disabled the buttons; refine them
         self._status_label.setText(label)
-        self._refresh_undo_button()
-        issues = [f"{p}: {r}" for p, r in result["skipped"] + result["failed"]]
+        issues = [f"{p}: {r}" for p, r in skipped + failed]
         if issues:
             QMessageBox.warning(self, "Some files could not be moved", "\n".join(issues[:10]))
 
@@ -1569,47 +1629,18 @@ class MainWindow(QMainWindow):
         import music  # needs numpy: only after audio_support() said it is installed
 
         self._music_roots = roots
-        self._music_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(0)
-        self._status_label.setText("Looking for duplicate music... scanning folders")
         cache_path = os.path.join(os.path.dirname(self._log_path), "audio-cache.sqlite")
         threshold = music.SENSITIVITY[self._music_sens.currentText()]
-        self._music_thread = QThread(self)
-        self._music_worker = MusicWorker(
-            roots, threshold, cache_path, self._skip_hidden.isChecked(),
-            self._protect_projects.isChecked(),
+        self._music_job.start(
+            lambda: MusicWorker(
+                roots, threshold, cache_path, self._skip_hidden.isChecked(),
+                self._protect_projects.isChecked(),
+            ),
+            status="Looking for duplicate music... scanning folders",
         )
-        self._music_worker.moveToThread(self._music_thread)
-        self._music_thread.started.connect(self._music_worker.run)
-        self._music_worker.progress.connect(self._on_music_progress)
-        self._music_worker.finished.connect(self._on_music_finished)
-        self._music_worker.failed.connect(self._on_music_failed)
-        self._music_thread.start()
 
-    def _on_music_progress(self, phase: str, done: int, total: int) -> None:
-        self._progress.setMaximum(max(total, 1))
-        self._progress.setValue(min(done, max(total, 1)))
-        self._status_label.setText(f"{phase}... {done}/{total}")
-
-    def _cleanup_music(self) -> None:
-        self._music_done = True
-        self._set_scanning_ui(False)
-        thread = self._music_thread
-        worker = self._music_worker
-        self._music_thread = None
-        self._music_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_music_failed(self, message: str) -> None:
-        self._cleanup_music()
-        QMessageBox.critical(self, "Music search failed", message)
-
-    def _on_music_finished(self, groups: list, cancelled: bool) -> None:
-        self._cleanup_music()
+    def _music_finished(self, payload) -> None:
+        groups, cancelled = payload
         if cancelled:
             self._status_label.setText("Music search cancelled")
             return
@@ -1657,42 +1688,18 @@ class MainWindow(QMainWindow):
         import images
 
         self._images_roots = roots
-        self._images_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(0)
-        self._status_label.setText("Looking for similar pictures... scanning folders")
         cache_path = os.path.join(os.path.dirname(self._log_path), "images-cache.sqlite")
         max_bits = images.SENSITIVITY[self._images_sens.currentText()]
-        self._images_thread = QThread(self)
-        self._images_worker = ImageWorker(
-            roots, max_bits, cache_path, self._skip_hidden.isChecked(),
-            self._protect_projects.isChecked(),
+        self._images_job.start(
+            lambda: ImageWorker(
+                roots, max_bits, cache_path, self._skip_hidden.isChecked(),
+                self._protect_projects.isChecked(),
+            ),
+            status="Looking for similar pictures... scanning folders",
         )
-        self._images_worker.moveToThread(self._images_thread)
-        self._images_thread.started.connect(self._images_worker.run)
-        self._images_worker.progress.connect(self._on_music_progress)
-        self._images_worker.finished.connect(self._on_images_finished)
-        self._images_worker.failed.connect(self._on_images_failed)
-        self._images_thread.start()
 
-    def _cleanup_images(self) -> None:
-        self._images_done = True
-        self._set_scanning_ui(False)
-        thread = self._images_thread
-        worker = self._images_worker
-        self._images_thread = None
-        self._images_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_images_failed(self, message: str) -> None:
-        self._cleanup_images()
-        QMessageBox.critical(self, "Picture search failed", message)
-
-    def _on_images_finished(self, groups: list, cancelled: bool) -> None:
-        self._cleanup_images()
+    def _images_finished(self, payload) -> None:
+        groups, cancelled = payload
         if cancelled:
             self._status_label.setText("Picture search cancelled")
             return
@@ -1737,40 +1744,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
                 return
         self._models_roots = roots
-        self._models_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(0)
-        self._status_label.setText("Looking for similar 3D models... scanning folders")
         cache_path = os.path.join(os.path.dirname(self._log_path), "models-cache.sqlite")
-        self._models_thread = QThread(self)
-        self._models_worker = ModelWorker(
-            roots, cache_path, self._skip_hidden.isChecked(), self._protect_projects.isChecked(),
+        self._models_job.start(
+            lambda: ModelWorker(
+                roots, cache_path, self._skip_hidden.isChecked(), self._protect_projects.isChecked(),
+            ),
+            status="Looking for similar 3D models... scanning folders",
         )
-        self._models_worker.moveToThread(self._models_thread)
-        self._models_thread.started.connect(self._models_worker.run)
-        self._models_worker.progress.connect(self._on_music_progress)
-        self._models_worker.finished.connect(self._on_models_finished)
-        self._models_worker.failed.connect(self._on_models_failed)
-        self._models_thread.start()
 
-    def _cleanup_models(self) -> None:
-        self._models_done = True
-        self._set_scanning_ui(False)
-        thread = self._models_thread
-        worker = self._models_worker
-        self._models_thread = None
-        self._models_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_models_failed(self, message: str) -> None:
-        self._cleanup_models()
-        QMessageBox.critical(self, "3D model search failed", message)
-
-    def _on_models_finished(self, result: dict, cancelled: bool) -> None:
-        self._cleanup_models()
+    def _models_finished(self, payload) -> None:
+        result, cancelled = payload
         if cancelled:
             self._status_label.setText("3D model search cancelled")
             return
@@ -1819,42 +1802,18 @@ class MainWindow(QMainWindow):
         import videos
 
         self._videos_roots = roots
-        self._videos_done = False
-        self._set_scanning_ui(True)
-        self._progress.setMaximum(0)
-        self._status_label.setText("Looking for similar videos... scanning folders")
         cache_path = os.path.join(os.path.dirname(self._log_path), "videos-cache.sqlite")
         max_bits = videos.SENSITIVITY[self._videos_sens.currentText()]
-        self._videos_thread = QThread(self)
-        self._videos_worker = VideoWorker(
-            roots, max_bits, cache_path, self._skip_hidden.isChecked(),
-            self._protect_projects.isChecked(),
+        self._videos_job.start(
+            lambda: VideoWorker(
+                roots, max_bits, cache_path, self._skip_hidden.isChecked(),
+                self._protect_projects.isChecked(),
+            ),
+            status="Looking for similar videos... scanning folders",
         )
-        self._videos_worker.moveToThread(self._videos_thread)
-        self._videos_thread.started.connect(self._videos_worker.run)
-        self._videos_worker.progress.connect(self._on_music_progress)
-        self._videos_worker.finished.connect(self._on_videos_finished)
-        self._videos_worker.failed.connect(self._on_videos_failed)
-        self._videos_thread.start()
 
-    def _cleanup_videos(self) -> None:
-        self._videos_done = True
-        self._set_scanning_ui(False)
-        thread = self._videos_thread
-        worker = self._videos_worker
-        self._videos_thread = None
-        self._videos_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-        self._verify_btn.setEnabled(len(self._groups) >= 1 and not self._verified)
-        self._update_trash_ui()
-
-    def _on_videos_failed(self, message: str) -> None:
-        self._cleanup_videos()
-        QMessageBox.critical(self, "Video search failed", message)
-
-    def _on_videos_finished(self, groups: list, cancelled: bool) -> None:
-        self._cleanup_videos()
+    def _videos_finished(self, payload) -> None:
+        groups, cancelled = payload
         if cancelled:
             self._status_label.setText("Video search cancelled")
             return
@@ -1918,9 +1877,21 @@ class MainWindow(QMainWindow):
             self._refresh_protection()
             self._refresh_trace_buttons()
 
+    def _pending_undo_entries(self) -> list:
+        """The undo log's restorable entries, cached until the log changes.
+
+        Every checkbox toggle re-parsed the ENTIRE undo log and lexisted every
+        entry (cleanup.pending_undo); with a long history that was the most
+        expensive part of a toggle. The log only changes on a trash or an
+        undo, so those invalidate the cache (self._undo_entries_cache).
+        """
+        if self._undo_entries_cache is None:
+            self._undo_entries_cache = cleanup.pending_undo(self._log_path)
+        return self._undo_entries_cache
+
     def _refresh_undo_button(self) -> None:
         """Enable Undo only when idle and the last Trash run can be restored."""
-        entries = cleanup.pending_undo(self._log_path)
+        entries = self._pending_undo_entries()
         self._undo_btn.setEnabled(bool(entries) and not self._is_busy())
         if entries:
             last = max(e["time"] for e in entries)
@@ -1933,7 +1904,7 @@ class MainWindow(QMainWindow):
         """Restore the files of the most recent Trash run, after confirmation."""
         if self._is_busy():
             return
-        entries = cleanup.pending_undo(self._log_path)
+        entries = self._pending_undo_entries()
         if not entries:
             self._refresh_undo_button()
             return
@@ -1953,8 +1924,18 @@ class MainWindow(QMainWindow):
         )
         if reply != QMessageBox.Yes:
             return
-        result = cleanup.undo_last(self._log_path, entries)
-        self._refresh_undo_button()
+        # Threaded: undo_last renames files one by one and can be slow when
+        # the Trash sits on a network share.
+        self._undo_job.start(
+            lambda: UndoWorker(self._log_path, entries),
+            status=f"Restoring {len(batch)} file(s)...",
+        )
+
+    def _undo_finished(self, payload) -> None:
+        """Report a finished undo; the log grew, so re-read it."""
+        result = payload[0]
+        self._undo_entries_cache = None
+        self._update_trash_ui()   # the job disabled the buttons; refine them
         self._status_label.setText(
             f"Restored {len(result['restored'])} files, "
             f"{len(result['skipped'])} skipped - scan again to see them in results"
@@ -1968,11 +1949,11 @@ class MainWindow(QMainWindow):
 
     def _update_trash_ui(self) -> None:
         """Update the Trash button and the status label from the current selection."""
-        self._refresh_trash_button()
+        paths, total = self._selection_stats()   # ONE walk for everything below
+        self._refresh_trash_button(paths)
         if not self._is_busy():
-            selected = self._selected_paths()
             self._status_label.setText(
-                f"{len(selected)} files selected ({format_size(self._selected_size())})"
+                f"{len(paths)} files selected ({format_size(total)})"
             )
 
     def _on_preview_toggled(self, shown: bool) -> None:
@@ -2112,38 +2093,30 @@ class MainWindow(QMainWindow):
         if not self._verified or self._is_busy():
             return
         self._preview.release_media()  # a playing file must not be held open while it is trashed
-        self._trash_done = False
-        self._set_trashing_ui(True)
         total = len(plan)
-        self._progress.setMaximum(total)
-        self._progress.setValue(0)
-        self._status_label.setText(f"Moving to Trash... 0/{total}")
-
-        self._trash_thread = QThread(self)
-        self._trash_worker = TrashWorker(
-            self._groups, plan, self._trash_fn, protection=self._build_protection()
+        self._trash_job.start(
+            lambda: TrashWorker(
+                self._groups, plan, self._trash_fn,
+                protection=self._build_protection(),
+                log_path=self._log_path,
+            ),
+            status=f"Moving to Trash... 0/{total}",
+            total=total,
         )
-        self._trash_worker.moveToThread(self._trash_thread)
-        self._trash_thread.started.connect(self._trash_worker.run)
-        self._trash_worker.progress.connect(self._on_trash_progress)
-        self._trash_worker.finished.connect(self._on_trash_finished)
-        self._trash_worker.failed.connect(self._on_trash_failed)
-        self._trash_thread.start()
 
-    def _on_trash_progress(self, done: int, total: int, path: str) -> None:
-        """Update the progress bar and status label from the trash worker."""
-        self._progress.setMaximum(total)
-        self._progress.setValue(done)
-        self._status_label.setText(f"Moving to Trash... {done}/{total}")
+    def _trash_finished(self, payload) -> None:
+        """Handle a finished trash run: update groups, tree and status.
 
-    def _on_trash_finished(self, result: dict) -> None:
-        """Handle a finished trash run: update groups, tree, log and status."""
+        The undo log was already written INSIDE the worker, immediately after
+        the moves (TrashWorker), so a crash in that window cannot leave
+        trashed files without an undo record any more.
+        """
+        result = payload[0]
         moved = result.get("moved", [])
         skipped = result.get("skipped", [])
         failed = result.get("failed", [])
         cancelled = result.get("cancelled", False)
         bytes_moved = result.get("bytes_moved", 0)
-        self._last_trash_result = result
 
         moved_set = set(moved)
         new_groups = []
@@ -2158,14 +2131,10 @@ class MainWindow(QMainWindow):
                 new_groups.append(g2)
         self._groups = new_groups
 
-        self._cleanup_trash()
         self._populate(new_groups, verified=True)
-
-        log_failed = False
-        try:
-            cleanup.append_log(self._log_path, moved, result.get("destinations"))
-        except OSError:
-            log_failed = True
+        # The job retired BEFORE this handler ran, so _set_busy_ui refreshed
+        # the Export button against the OLD group list: re-check it here.
+        self._export_btn.setEnabled(bool(new_groups))
 
         label = (
             f"Moved {len(moved)} files ({format_size(bytes_moved)}) to Trash, "
@@ -2173,11 +2142,16 @@ class MainWindow(QMainWindow):
         )
         if cancelled:
             label += " (cancelled)"
-        if log_failed:
-            label += " - WARNING: could not write the undo log, Undo is unavailable"
         self._verified = True
+        self._undo_entries_cache = None   # the log grew: re-parse on next read
         self._refresh_trash_button()
         self._status_label.setText(label)
+
+        if result.get("log_error"):
+            # The files ARE in the Trash and gone from the list above; only
+            # the undo record is missing.
+            self._show_error("Undo log not written", result["log_error"],
+                             result.get("log_traceback", ""))
 
         if skipped or failed:
             items = [f"{p}: {r}" for p, r in (skipped + failed)]
@@ -2186,50 +2160,15 @@ class MainWindow(QMainWindow):
                 text += f"\n... and {len(items) - 10} more"
             QMessageBox.warning(self, "Some files could not be moved", text)
 
-    def _on_trash_failed(self, message: str) -> None:
-        """Handle a failed trash run: re-enable the UI and show the error."""
-        self._cleanup_trash()
+    def _trash_failed(self) -> None:
+        """A failed trash run: report it (the dialog comes from JobRunner).
+
+        The failure can be "the undo log could not be written" AFTER the move:
+        the dialog's message then says the files are already in the Trash.
+        """
         self._status_label.setText("Trash failed")
-        QMessageBox.critical(self, "Trash failed", message)
-
-    def _cleanup_trash(self) -> None:
-        """Tear down the trash worker thread after a finished/failed run."""
-        self._trash_done = True
-        self._set_trashing_ui(False)
-        thread = self._trash_thread
-        worker = self._trash_worker
-        self._trash_thread = None
-        self._trash_worker = None
-        if thread is not None:
-            self._retire_thread(thread, worker)
-
-    def _set_trashing_ui(self, trashing: bool) -> None:
-        """Disable the rest of the UI while trashing and show the progress bar."""
-        self._scan_btn.setEnabled(not trashing)
-        self._add_btn.setEnabled(not trashing)
-        self._remove_btn.setEnabled(not trashing)
-        self._mode_exact.setEnabled(not trashing)
-        self._mode_similar.setEnabled(not trashing)
-        self._mode_content.setEnabled(not trashing)
-        self._case_sensitive.setEnabled(not trashing)
-        self._include_empty.setEnabled(not trashing)
-        self._skip_hidden.setEnabled(not trashing)
-        self._verify_btn.setEnabled(False)
-        self._export_btn.setEnabled(not trashing and len(self._groups) > 0)
-        self._trash_btn.setEnabled(False)
-        self._select_btn.setEnabled(not trashing)
-        self._cancel_btn.setEnabled(trashing)
-        if trashing:
-            for btn in (self._trace_btn, self._safe_delete_btn, self._safe_add_btn, self._safe_list_btn,
-                        self._damaged_btn, self._music_btn, self._images_btn, self._videos_btn,
-                        self._models_btn):
-                btn.setEnabled(False)
-        if trashing:
-            self._progress.show()
-        else:
-            self._progress.hide()
-            self._progress.setMaximum(0)
-            self._progress.setValue(0)
+        self._undo_entries_cache = None
+        self._refresh_undo_button()
 
     # --- context menu / double-click actions ---
 
@@ -2277,26 +2216,59 @@ class MainWindow(QMainWindow):
 
     # --- thumbnails ---
 
+    def _thumb_cache_get(self, path: str):
+        """Cached thumbnail with LRU promotion: a hit moves the entry to the newest end.
+
+        The cache is an OrderedDict: eviction (THUMB_CACHE_MAX) drops the
+        OLDEST entry, so without promotion a thumbnail every visible row was
+        using could be evicted while cold one-tile thumbs survived (FIFO).
+        """
+        value = self._thumb_cache.get(path)
+        if value is not None:   # a QPixmap or a reason string: both are hits
+            self._thumb_cache.move_to_end(path)
+        return value
+
     def _attach_thumbnail(self, item, path: str) -> None:
         """Give an image row its cached thumbnail, or a placeholder to be filled in."""
         if not self._show_thumbs.isChecked() or not thumbs.has_thumbnail(path):
             return
-        cached = self._thumb_cache.get(path)
+        cached = self._thumb_cache_get(path)
         self._thumb_items.setdefault(path, []).append(item)
-        if cached is False:
+        self._apply_thumb(item, path, cached)
+
+    def _apply_thumb(self, item, path: str, value) -> None:
+        """Draw one row from a cache value: a QPixmap, an absence reason, or None.
+
+        None (never loaded) keeps the transparent placeholder so the row
+        reserves its space. A reason string words the row by WHY the picture
+        is absent: "too big to bother" (thumbs.TOO_BIG / TOO_BIG_FILE) is not
+        "damaged" (thumbs.BROKEN) - the old code conflated the two.
+        """
+        if isinstance(value, str):
             if thumbs.is_image(path):
-                self._mark_broken(item)  # could not be decoded
+                if value == thumbs.BROKEN:
+                    self._mark_broken(item)
+                else:
+                    # Too big to bother: the file is fine, so no "?" - keep the
+                    # space and say why in the tooltip.
+                    item.setIcon(0, QIcon(self._thumb_placeholder))
+                    self._append_tool_tip(item, _thumb_absent_note(value))
             # a 3D model that cannot be drawn just keeps its plain row
+        elif isinstance(value, QPixmap):
+            item.setIcon(0, QIcon(value))
         else:
-            item.setIcon(0, QIcon(cached if cached is not None else self._thumb_placeholder))
+            item.setIcon(0, QIcon(self._thumb_placeholder))
+
+    def _append_tool_tip(self, item, note: str) -> None:
+        """Append `note` to a row's tooltip once (redraws must not stack it)."""
+        existing = item.toolTip(0)
+        if note not in existing:
+            item.setToolTip(0, f"{existing}\n{note}" if existing else note)
 
     def _mark_broken(self, item) -> None:
         """Show that an image cannot be opened, instead of a blank row."""
         item.setIcon(0, QIcon(self._thumb_broken))
-        note = "Cannot be opened as an image - it may be damaged"
-        existing = item.toolTip(0)
-        if note not in existing:
-            item.setToolTip(0, f"{existing}\n{note}" if existing else note)
+        self._append_tool_tip(item, "Cannot be opened as an image - it may be damaged")
 
     def _on_thumbs_toggled(self) -> None:
         if self._groups and not self._is_busy():
@@ -2328,7 +2300,7 @@ class MainWindow(QMainWindow):
                 wanted.add(path)
                 if (
                     path in self._thumb_items
-                    and path not in self._thumb_cache
+                    and self._thumb_cache_get(path) is None   # hit: promote (LRU)
                     and path not in self._thumb_pending
                 ):
                     self._thumb_pending.add(path)
@@ -2377,28 +2349,20 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass  # the row was deleted by a redraw
 
-    def _on_thumb_ready(self, path: str, image) -> None:
+    def _on_thumb_ready(self, path: str, image, reason: str) -> None:
         self._thumb_pending.discard(path)
         if path == self._bg_current:
             self._bg_current = None
-        self._thumbs_loaded += 1
-        if image.isNull():
-            self._thumb_cache[path] = False
-            icon = None
-            if not thumbs.is_image(path):
-                return  # a model we cannot draw is not "damaged"; leave the row as it is
-        else:
-            pixmap = QPixmap.fromImage(image)
-            self._thumb_cache[path] = pixmap
-            icon = QIcon(pixmap)
-        while len(self._thumb_cache) > 800:
-            self._thumb_cache.popitem(last=False)
+        # Cache the QPixmap, or the reason string when absent (a model we
+        # cannot draw keeps its plain row - _apply_thumb skips non-images).
+        value = QPixmap.fromImage(image) if not image.isNull() else (reason or thumbs.BROKEN)
+        self._thumb_cache[path] = value
+        self._thumb_cache.move_to_end(path)   # a fresh result is the newest (LRU)
+        while len(self._thumb_cache) > THUMB_CACHE_MAX:
+            self._thumb_cache.popitem(last=False)   # evict the LEAST recently used
         for item in self._thumb_items.get(path, ()):
             try:
-                if icon is None:
-                    self._mark_broken(item)
-                else:
-                    item.setIcon(0, icon)
+                self._apply_thumb(item, path, value)
             except RuntimeError:
                 pass  # the row was deleted by a redraw
 
@@ -2458,12 +2422,18 @@ class MainWindow(QMainWindow):
 
     def _export_to(self, path: str) -> None:
         """Export the current groups to path and report the result."""
-        try:
-            n = export.export_csv(self._groups, path)
-        except OSError as e:
-            QMessageBox.critical(self, "Export failed", str(e))
-            return
+        # Threaded: a huge result set (hundreds of thousands of rows) takes
+        # seconds to write, which used to freeze the window behind the button.
+        self._export_job.start(
+            lambda: ExportWorker(self._groups, path),
+            status="Exporting...",
+        )
+
+    def _export_finished(self, payload) -> None:
+        """Report a finished export (the payload carries the row count and path)."""
+        n, path = payload
         self._last_export_folder = os.path.dirname(path)
+        self._update_trash_ui()   # the job disabled the buttons; refine them
         self._status_label.setText(f"Exported {n} rows to {path}")
 
     # --- settings persistence ---
@@ -2666,7 +2636,7 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
                               "mtime": 0.0, "group_index": 0}])
     finally:
         QMessageBox.question = _real_question
-    assert window._trash_thread is None, "trash thread started without verification (S1)"
+    assert not window._trash_job.running, "trash job started without verification (S1)"
     window._clear_selection()
 
     assert format_size(0) == "0 B"
@@ -2717,12 +2687,15 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     )
 
     # Export: the button is enabled after verify, and _export_to writes a CSV
-    # whose data rows equal the number of files in window._groups.
+    # whose data rows equal the number of files in window._groups. The export
+    # runs in a worker thread now, so wait for it like every other job.
     assert window._export_btn.isEnabled(), "Export should be enabled after verify"
     tmpdir = tempfile.mkdtemp()
     try:
         csv_path = os.path.join(tmpdir, "export_test.csv")
         window._export_to(csv_path)
+        _wait_for(window, "_export_done")
+        assert window._export_done, "export did not finish within 10 s"
         with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
             rows = list(csv.reader(f))
         expected_rows = sum(len(g["files"]) for g in window._groups)

@@ -3,7 +3,7 @@
 make_test_data.py - build a folder tree with known duplicates for testing.
 
 Usage:
-    python make_test_data.py ./testdata
+    python make_test_data.py ./testdata   (no argument: run the self-test)
 
 Creates:
   - Exact duplicates: same name, same content, different folders
@@ -99,10 +99,34 @@ def print_groups(title: str, groups: dict, note: str = "") -> None:
             print(f"      {p}")
 
 
+def selftest() -> int:
+    """No-argument mode: build the tree in a temp folder and verify it."""
+    import tempfile
+
+    specs = build_specs()
+    rels = [rel for rel, _ in specs]
+    assert len(rels) == len(set(rels)), "every relative path must be unique"
+    # deterministic content: the same seed gives the same bytes, so the
+    # test data is reproducible across runs.
+    assert deterministic_bytes(11, 64) == deterministic_bytes(11, 64)
+    with tempfile.TemporaryDirectory() as td:
+        target = Path(td) / "data"
+        written = write_tree(target)
+        assert written == specs
+        for rel, content in specs:
+            path = target / rel
+            assert path.is_file(), rel
+            assert path.read_bytes() == content, rel
+    print("MAKE_TEST_DATA SELFTEST OK")
+    return 0
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) > 2:
         print("Usage: python make_test_data.py <target_folder>")
         return 1
+    if len(sys.argv) == 1:
+        return selftest()
 
     target = Path(sys.argv[1]).resolve()
     if target.exists() and any(target.iterdir()):

@@ -14,12 +14,15 @@ their hash carries no information.
 
 from __future__ import annotations
 
-import multiprocessing
 import os
-import sqlite3
+import struct
 import threading
-from concurrent.futures import ProcessPoolExecutor
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
+
+import poolrun
+from cache import SqliteCache
+from grouping import cluster
+from util import default_workers, popcount
 
 VERSION = 2
 HASH_BITS = 128
@@ -30,10 +33,7 @@ ASPECT_TOLERANCE = 0.10      # shapes may differ by 10 % (width/height ratio)
 COLOUR_TOLERANCE = 40        # mean difference (0-255) of the 2x2 average colours
 FLAT_RANGE = 12              # grey range below this = no usable detail
 THUMB = 64                   # decode size (Qt can scale JPEGs while decoding)
-
-
-def default_workers() -> int:
-    return min(max((os.cpu_count() or 2) // 2, 2), 12)
+HASH_BYTES = HASH_BITS // 8 + 12   # 16 look-bit bytes + 12 colour bytes
 
 
 # --- hashing -----------------------------------------------------------------
@@ -60,9 +60,17 @@ def hash_image(path: str):
     if not reader.canRead():
         return None
     width, height = size.width(), size.height()
-    if size.isValid() and (
-        reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90
-    ):
+    # A quarter turn shows the picture on its side, so the DISPLAYED width and
+    # height swap. Listed by NAME, not by a bit test: reader.size() is the RAW
+    # size and transformation() says how the shown orientation relates to it.
+    # The old `transformation() & Rotate90` only looked right because of this
+    # Qt's numeric values (exactly the four quarter-turn members carry bit 4);
+    # a `Rotate90 | Rotate270` mask would also catch Mirror, Flip and
+    # Rotate180, none of which swap the dimensions.
+    T = QImageIOHandler.Transformation
+    sideways = (T.TransformationRotate90, T.TransformationRotate270,
+                T.TransformationMirrorAndRotate90, T.TransformationFlipAndRotate90)
+    if size.isValid() and reader.transformation() in sideways:
         width, height = height, width  # EXIF says the picture is shown turned on its side
     reader.setScaledSize(QSize(THUMB, THUMB))
     img = reader.read()
@@ -104,53 +112,52 @@ def compute_one(path: str) -> tuple:
 # --- cache -------------------------------------------------------------------
 
 class ImageCache:
-    """SQLite cache of image hashes, validated by size, mtime and algorithm version."""
+    """SQLite cache of image hashes, validated by size, mtime and algorithm version.
+
+    Thin adapter over cache.SqliteCache (the storage, freshness rule, failure
+    sentinel, corruption handling and batching are shared with the audio,
+    video and model caches): one blob per file = a 9-byte header (width,
+    height, flat flag) + 28 hash bytes. An empty hash section is the failure
+    sentinel (a file Qt cannot decode, remembered so it is not retried until
+    the file changes); a blob that is neither of those lengths is a truncated
+    write and counts as a miss.
+    """
+
+    _HEAD = 9                            # struct.pack(">iiB", w, h, flat)
 
     def __init__(self, path: str) -> None:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self._lock = threading.Lock()
-        with self._lock:
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS img (path TEXT PRIMARY KEY, size INTEGER, "
-                "mtime REAL, ver INTEGER, w INTEGER, h INTEGER, flat INTEGER, hash BLOB)"
-            )
-            self._db.commit()
+        self._cache = SqliteCache(path, valid=self._valid)
+
+    @staticmethod
+    def _valid(blob: bytes) -> bool:
+        return len(blob) in (0, ImageCache._HEAD, ImageCache._HEAD + HASH_BYTES)
 
     def get(self, path: str, size: int, mtime: float):
         """(hash, w, h, flat) | (b"", 0, 0, False) for an undecodable file | None if unknown/stale."""
-        with self._lock:
-            row = self._db.execute(
-                "SELECT size, mtime, ver, w, h, flat, hash FROM img WHERE path = ?", (path,)
-            ).fetchone()
-        if row is None or row[0] != size or abs(row[1] - mtime) > 0.001 or row[2] != VERSION:
+        blob = self._cache.get(path, size, mtime, VERSION)
+        if blob is None:
             return None
-        return bytes(row[6] or b""), row[3], row[4], bool(row[5])
+        if len(blob) != self._HEAD + HASH_BYTES:
+            return b"", 0, 0, False                    # the failure sentinel
+        w, h, flat = struct.unpack(">iiB", blob[:self._HEAD])
+        return blob[self._HEAD:], w, h, bool(flat)
 
     def put_many(self, rows) -> None:
         """rows: (path, size, mtime, hash bytes, w, h, flat)."""
-        data = [(p, s, m, VERSION, w, h, int(flat), hb) for p, s, m, hb, w, h, flat in rows]
-        with self._lock:
-            self._db.executemany("INSERT OR REPLACE INTO img VALUES (?,?,?,?,?,?,?,?)", data)
-            self._db.commit()
+        self._cache.put_many(
+            (p, s, m, VERSION, struct.pack(">iiB", w, h, int(bool(flat))) + hb)
+            for p, s, m, hb, w, h, flat in rows
+        )
 
     def close(self) -> None:
-        with self._lock:
-            self._db.close()
+        self._cache.close()
+
+    def prune(self, live: Iterable[str]) -> int:
+        """Delete rows whose path is no longer in `live` (see cache.SqliteCache.prune)."""
+        return self._cache.prune(live)
 
 
 # --- matching ----------------------------------------------------------------
-
-def _popcount(a):
-    import numpy as np
-
-    if hasattr(np, "bitwise_count"):
-        return np.bitwise_count(a).astype(np.int16)
-    table = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    return table[a.view(np.uint8).reshape(a.shape + (8,))].sum(axis=-1).astype(np.int16)
-
 
 def find_matches(items: list, max_bits: int, cancel_flag=None, progress_cb=None) -> list:
     """items: dicts with "hash" (28 bytes: 16 look bits + 12 colour bytes) and "ratio" (width/height).
@@ -171,7 +178,7 @@ def find_matches(items: list, max_bits: int, cancel_flag=None, progress_cb=None)
         if cancel_flag is not None and cancel_flag.is_set():
             return []
         x = words[i + 1:] ^ words[i]
-        dist = _popcount(x[:, 0]) + _popcount(x[:, 1])
+        dist = popcount(x[:, 0]) + popcount(x[:, 1])
         idx = np.nonzero(dist <= max_bits)[0]
         if idx.size:
             j = idx + i + 1
@@ -184,55 +191,12 @@ def find_matches(items: list, max_bits: int, cancel_flag=None, progress_cb=None)
     return edges
 
 
-def _find(parent: dict, x):
-    while parent[x] != x:
-        parent[x] = parent[parent[x]]
-        x = parent[x]
-    return x
-
-
 _LOSSLESS = {".png", ".bmp", ".tif", ".tiff"}
 
 
 def _keep_key(f: dict) -> tuple:
     lossless = os.path.splitext(f["name"])[1].lower() in _LOSSLESS
     return (f["width"] * f["height"], lossless, f["size"], -len(f["path"]))
-
-
-def cluster(hashes: list, edges: list, max_bits: int) -> list[list[int]]:
-    """Split the linked pictures into groups where EVERY PAIR is within max_bits. Plain linking would chain A~B~C into one group even
-    though A and C look nothing alike; this prevents that."""
-    ints = [int.from_bytes(h[:16], "big") for h in hashes]
-    parent = {}
-    for i, j, _d in edges:
-        for k in (i, j):
-            parent.setdefault(k, k)
-        a, b = _find(parent, i), _find(parent, j)
-        if a != b:
-            parent[a] = b
-    comps: dict[int, list[int]] = {}
-    for k in parent:
-        comps.setdefault(_find(parent, k), []).append(k)
-    out = []
-    for members in comps.values():
-        rest = sorted(members)
-        while len(rest) >= 2:
-            near = {m: [o for o in rest if o != m and bin(ints[m] ^ ints[o]).count("1") <= max_bits]
-                    for m in rest}
-            centre = max(rest, key=lambda m: (len(near[m]), -m))
-            if not near[centre]:
-                break
-            def dist(a, b):
-                return bin(ints[a] ^ ints[b]).count("1")
-
-            group = [centre]
-            for o in sorted(near[centre], key=lambda m: (dist(centre, m), m)):
-                if all(dist(o, m) <= max_bits for m in group):   # every PAIR must be close
-                    group.append(o)
-            group.sort()
-            out.append(group)
-            rest = [m for m in rest if m not in group]
-    return out
 
 
 def suggest_keeper(files: list) -> int:
@@ -278,42 +242,26 @@ def find_image_duplicates(
                 todo.append(e)
             else:
                 info[e.path] = row
-        total = len(todo)
-        report("Hashing pictures", 0, total)
-        batch, done = [], 0
+        if cache:
+            cache.prune(e.path for e in files)     # rows of deleted files go; one table pass
 
-        def store(rows):
-            if cache and rows:
-                cache.put_many(rows)
+        def store(results):
+            if cache:
+                cache.put_many(
+                    (p, by_path[p].size, by_path[p].mtime, hb, w, h, flat)
+                    for p, hb, w, h, flat, _err in results
+                )
 
         def accept(result):
-            nonlocal done
             path, hb, w, h, flat, _err = result
             info[path] = (hb, w, h, flat)
-            e = by_path[path]
-            batch.append((path, e.size, e.mtime, hb, w, h, flat))
-            done += 1
-            if done % 25 == 0 or done == total:
-                report("Hashing pictures", done, total)
-            if len(batch) >= 200:
-                store(batch[:])
-                batch.clear()
 
-        if workers and total > 16:
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(workers, mp_context=ctx) as pool:
-                for result in pool.map(compute_one, [e.path for e in todo], chunksize=8):
-                    accept(result)
-                    if cancelled():
-                        pool.shutdown(wait=True, cancel_futures=True)
-                        break
-        else:
-            for e in todo:
-                accept(compute_one(e.path))
-                if cancelled():
-                    break
-        store(batch)
-        if cancelled():
+        if poolrun.run(
+            [e.path for e in todo], compute_one, accept, store,
+            workers=workers, chunksize=8, pool_min=16,
+            batch_size=200, report_every=25,
+            phase="Hashing pictures", report=report, cancel_flag=cancel_flag,
+        ):
             return []
     finally:
         if cache:
@@ -328,7 +276,10 @@ def find_image_duplicates(
     if cancelled():
         return []
 
-    comps = cluster([it["hash"] for it in items], edges, max_bits)
+    # Every pair inside a group must itself be an edge (Hamming bits, aspect
+    # AND colour): grouping.cluster chains the links into cliques, so a file
+    # far from a group's centre is left out (min_size=2: no one-file groups).
+    comps = cluster(len(items), edges, min_size=2)   # a one-file "group" has nothing to compare
 
     groups = []
     for members in comps:
@@ -353,6 +304,7 @@ def find_image_duplicates(
 
 if __name__ == "__main__":
     import shutil
+    import struct
     import sys
     import tempfile
 
@@ -412,16 +364,50 @@ if __name__ == "__main__":
         assert all(not ({"b.png", "c.png"} & {f["name"] for f in g["files"]}) for g in loose)
         flat_in = [f["name"] for g in loose for f in g["files"]]
         assert "blank1.png" not in flat_in and "broken.jpg" not in flat_in
-        # clustering: A~B and B~C link up, but C is far from A, so C must not join A's group
+        # clustering: A~B and B~C link up, but C is far from A, so C must not join A's
+        # group - and every linked file must land in SOME group (no silent drops)
         base = 0
         near_a = base ^ 0b1111            # 4 bits from A
         near_b = near_a ^ (0b1111 << 8)   # 4 bits from B, 8 from A
         far_c = near_b ^ (0b1111 << 16)   # 4 bits from B, 12 from A
         hs = [v.to_bytes(16, "big") + bytes(12) for v in (base, near_a, near_b, far_c)]
-        groups_idx = cluster(hs, [(0, 1, 4), (1, 2, 4), (2, 3, 4)], 8)
+        groups_idx = cluster(4, [(0, 1, 4), (1, 2, 4), (2, 3, 4)])
+        assert groups_idx == [[0, 1], [2, 3]], groups_idx
         assert all(bin(int.from_bytes(hs[a][:16], "big") ^ int.from_bytes(hs[b][:16], "big")).count("1") <= 8
                    for g in groups_idx for a in g for b in g), groups_idx
         assert not any({0, 3} <= set(g) for g in groups_idx), groups_idx
+        # the pictures search never shows a one-file group: stranded nodes are dropped
+        star = cluster(5, [(1, 2, 1), (1, 3, 1), (1, 4, 1)], min_size=2)
+        assert star == [[1, 2]], star
+        for sens in SENSITIVITY.values():
+            assert all(len(g["files"]) >= 2 for g in find_image_duplicates(entries, workers=0, max_bits=sens))
+        # EXIF orientation: the reported size is the DISPLAYED one. Orientations
+        # 6 / 8 (a quarter turn) swap width and height; 2 / 3 (mirror / 180) do
+        # not. QImage cannot write EXIF, so the JPEG gets a hand-built APP1
+        # segment with a one-entry TIFF IFD (tag 274 = orientation).
+        src = os.path.join(td, "exif_src.jpg")
+        picture(42).save(src, "JPEG")
+        jpeg = open(src, "rb").read()
+        app0_len = struct.unpack(">H", jpeg[4:6])[0]
+        cut = 2 + 2 + app0_len                           # end of the JFIF APP0 segment
+
+        def oriented(name, orientation):
+            tiff = struct.pack("<2sHI", b"II", 42, 8) + struct.pack("<H", 1)
+            tiff += struct.pack("<HHII", 274, 3, 1, orientation) + struct.pack("<I", 0)
+            body = b"Exif\0\0" + tiff
+            seg = b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body
+            path = os.path.join(td, name)
+            open(path, "wb").write(jpeg[:cut] + seg + jpeg[cut:])
+            return path
+
+        h_plain = hash_image(src)
+        assert (h_plain[1], h_plain[2]) == (400, 300), h_plain[1:3]
+        for orientation, dims in ((6, (300, 400)), (8, (300, 400)),
+                                  (3, (400, 300)), (2, (400, 300))):
+            res = hash_image(oriented(f"exif_{orientation}.jpg", orientation))
+            assert res is not None and (res[1], res[2]) == dims, (orientation, res[1:3])
+        # a quarter turn really turns the picture: the hash changes
+        assert hash_image(oriented("exif_6b.jpg", 6))[0] != h_plain[0]
         # colour: same structure but very different average colour is not a match
         red, green = picture(7), picture(7)
         pr = QPainter(red); pr.fillRect(0, 0, 400, 300, QColor(255, 0, 0, 90)); pr.end()

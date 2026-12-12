@@ -3,8 +3,8 @@
 Off by default. Start the app with  SUPERDUPER_TIMING=1 ./run.sh  and it appends one
 line per event to  <data folder>/timing.log  (the same folder as the Undo log): how long
 a preview or thumbnail took to read, draw and show, whether the disk cache answered, and
-every moment the window froze for more than a tenth of a second. It records file NAMES
-only, never file contents.
+every moment the window froze for more than 120 ms (the app logs a ui_stall above a
+120 ms event-loop gap). It records file NAMES only, never file contents.
 """
 
 from __future__ import annotations
@@ -15,6 +15,9 @@ import time
 
 _lock = threading.Lock()
 _path: str | None = None
+# The folder whose existence we already ensured. makedirs ran on EVERY log
+# line before; one check per folder is enough (set_path resets it).
+_dir_made: str | None = None
 
 
 def enabled() -> bool:
@@ -23,8 +26,9 @@ def enabled() -> bool:
 
 def set_path(path: str) -> None:
     """Where the log goes (the app passes its data folder)."""
-    global _path
+    global _path, _dir_made
     _path = path
+    _dir_made = None  # a new log location needs its folder ensured again
 
 
 def path() -> str:
@@ -35,6 +39,7 @@ def log(event: str, **fields) -> None:
     """Append "HH:MM:SS.mmm event key=value ..." to the log when timing is on."""
     if not enabled():
         return
+    global _dir_made
     now = time.time()
     stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
     parts = []
@@ -46,7 +51,10 @@ def log(event: str, **fields) -> None:
     try:
         with _lock:
             target = path()
-            os.makedirs(os.path.dirname(target), exist_ok=True)
+            parent = os.path.dirname(target)
+            if parent and parent != _dir_made:
+                os.makedirs(parent, exist_ok=True)
+                _dir_made = parent  # one-shot: later lines skip the makedirs
             with open(target, "a", encoding="utf-8") as fh:
                 fh.write(line)
     except OSError:
@@ -76,6 +84,25 @@ if __name__ == "__main__":
         log("preview", file="a.stl", total_ms=12.345, hit=True)
         text = open(path()).read()
         assert " preview file=a.stl total_ms=12.3 hit=True" in text, text
+        assert _dir_made == os.path.dirname(path())
+
+        # the folder check is one-shot: later lines must not re-makedirs
+        calls = []
+        real_makedirs = os.makedirs
+        os.makedirs = lambda p, **kw: (calls.append(p), real_makedirs(p, **kw))[1]
+        try:
+            log("preview", file="b.stl", total_ms=1.0, hit=True)
+        finally:
+            os.makedirs = real_makedirs
+        assert not calls, f"makedirs must not run per line, got {calls}"
+        assert len(open(path()).read().splitlines()) == 2
+
+        # set_path to a new location re-arms the one-shot check
+        set_path(os.path.join(td, "sub", "dir", "t2.log"))
+        assert _dir_made is None
+        log("first", x=1)
+        assert os.path.isfile(path()) and _dir_made == os.path.dirname(path())
+        assert len(open(path()).read().splitlines()) == 1
     finally:
         import shutil
         shutil.rmtree(td, ignore_errors=True)

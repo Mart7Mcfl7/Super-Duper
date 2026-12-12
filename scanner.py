@@ -3,6 +3,10 @@
 Walks a set of root directories with os.scandir (explicit stack, no
 recursion, no os.walk) and collects FileEntry records for regular files.
 Symlinks and Windows junctions are never followed.
+
+A root the caller chose on purpose is ALWAYS scanned: skip_hidden,
+skip_projects and exclude_dirs only apply to directories found BELOW the
+roots, so scan([".../node_modules"], {"node_modules"}) scans the folder.
 """
 
 from __future__ import annotations
@@ -81,7 +85,9 @@ def scan(
     """Scan the given root directories for regular files.
 
     Args:
-        roots: Absolute (or relative) paths to start scanning from.
+        roots: Absolute (or relative) paths to start scanning from. A root
+            is ALWAYS scanned, even when its basename is in exclude_dirs
+            (the exclusion only applies to directories found below it).
         exclude_dirs: Directory names to skip (matched against the
             directory's basename at any depth).
         progress_cb: Optional callback invoked as
@@ -96,8 +102,8 @@ def scan(
 
     Returns:
         A tuple of (list of FileEntry, skipped_count). Each entry that
-        raises PermissionError, FileNotFoundError, or OSError is skipped
-        and counted.
+        raises OSError is skipped and counted (PermissionError and
+        FileNotFoundError are OSErrors).
     """
     entries: list[FileEntry] = []
     skipped = 0
@@ -142,19 +148,20 @@ def scan(
                             mtime=st.st_mtime,
                         )
                     )
-                except (PermissionError, FileNotFoundError, OSError):
+                except OSError:
                     skipped += 1
                 continue
             if os.path.isdir(abs_root) and not is_link_or_junction:
-                if os.path.basename(abs_root) in exclude_dirs:
-                    skipped += 1
-                    continue
+                # A root the caller chose on purpose is ALWAYS scanned, even
+                # when its basename is in exclude_dirs: scan([".../node_modules"],
+                # {"node_modules"}) must not silently return nothing. The
+                # exclusion only applies to directories found below the roots.
                 stack.append(abs_root)
                 root_set.add(abs_root)
                 continue
             # Root does not exist or is a symlink/junction -> skip.
             skipped += 1
-        except (PermissionError, FileNotFoundError, OSError):
+        except OSError:
             skipped += 1
 
     while stack:
@@ -178,7 +185,7 @@ def scan(
 
         try:
             it = os.scandir(current_dir)
-        except (PermissionError, FileNotFoundError, OSError):
+        except OSError:
             skipped += 1
             continue
 
@@ -198,7 +205,7 @@ def scan(
 
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
-                    except (PermissionError, FileNotFoundError, OSError):
+                    except OSError:
                         skipped += 1
                         continue
 
@@ -216,7 +223,7 @@ def scan(
 
                     try:
                         is_file = entry.is_file(follow_symlinks=False)
-                    except (PermissionError, FileNotFoundError, OSError):
+                    except OSError:
                         skipped += 1
                         continue
 
@@ -226,7 +233,7 @@ def scan(
 
                     try:
                         st = entry.stat(follow_symlinks=False)
-                    except (PermissionError, FileNotFoundError, OSError):
+                    except OSError:
                         skipped += 1
                         continue
 
@@ -250,7 +257,7 @@ def scan(
                                 # Progress callbacks must never crash the scan.
                                 pass
 
-                except (PermissionError, FileNotFoundError, OSError):
+                except OSError:
                     skipped += 1
                     continue
         finally:
@@ -265,9 +272,127 @@ def scan(
     return list(unique.values()), skipped
 
 
+def _selftest() -> None:
+    """Real asserts on tempfile data; runs with `python scanner.py` and no arguments.
+
+    Covers: plain scanning, hidden / project skipping, the root exemption
+    (a hidden, project or exclude-named ROOT is always scanned), overlapping
+    roots deduplication, file roots, cancellation, a raising progress
+    callback, symlink handling and the skipped counter. Windows junctions
+    take the same code path as symlinks (os.path.isjunction is Windows-only,
+    so they are exercised "as feasible" by the same asserts).
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        td = os.path.realpath(td)
+
+        def touch(rel: str, data: bytes = b"x") -> str:
+            full = os.path.join(td, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as fh:
+                fh.write(data)
+            return full
+
+        vis = touch("vis/b.txt")
+        touch("top_level.txt")
+        touch(".hidden/secret.txt")
+        touch("proj/src/x.txt")
+        os.makedirs(os.path.join(td, "proj", ".git"))
+        touch("node_modules/lib/y.js")
+        touch("excl/z.txt")
+        os.symlink(vis, os.path.join(td, "link.txt"))
+        os.symlink(os.path.join(td, "vis"), os.path.join(td, "dirlink"))
+
+        expected = {
+            vis,
+            os.path.join(td, "top_level.txt"),
+            os.path.join(td, ".hidden", "secret.txt"),
+            os.path.join(td, "proj", "src", "x.txt"),
+            os.path.join(td, "node_modules", "lib", "y.js"),
+            os.path.join(td, "excl", "z.txt"),
+        }
+
+        # --- plain scan: every regular file, nothing skipped ---
+        entries, skipped = scan([td], set())
+        got = {e.path for e in entries}
+        assert got == expected, f"missing {got ^ expected}"
+        assert skipped == 0, skipped
+        by_path = {e.path: e for e in entries}
+        assert by_path[vis].name == "b.txt"
+        assert by_path[vis].size == 1
+        assert by_path[vis].mtime > 0
+
+        # --- skip_hidden: hidden subfolders skipped; a hidden ROOT is still scanned ---
+        entries, _ = scan([td], set(), skip_hidden=True)
+        got = {e.path for e in entries}
+        assert os.path.join(td, ".hidden", "secret.txt") not in got
+        assert vis in got
+        entries, _ = scan([os.path.join(td, ".hidden")], set(), skip_hidden=True)
+        assert {e.path for e in entries} == {os.path.join(td, ".hidden", "secret.txt")}
+
+        # --- skip_projects: a project subfolder skipped; a project ROOT still scanned ---
+        entries, _ = scan([td], set(), skip_projects=True)
+        got = {e.path for e in entries}
+        assert os.path.join(td, "proj", "src", "x.txt") not in got
+        assert vis in got
+        entries, _ = scan([os.path.join(td, "proj")], set(), skip_projects=True)
+        assert {e.path for e in entries} == {os.path.join(td, "proj", "src", "x.txt")}
+
+        # --- exclude_dirs: subfolders skipped; the root exemption (audit fix) ---
+        entries, _ = scan([td], {"excl"})
+        got = {e.path for e in entries}
+        assert os.path.join(td, "excl", "z.txt") not in got and vis in got
+        # A root whose basename is excluded is still scanned (scan([".../node_modules"],
+        # {"node_modules"}) used to return 0 files, skipped=1).
+        entries, skipped = scan(
+            [os.path.join(td, "node_modules")], {"node_modules", "excl", "vis"}
+        )
+        assert {e.path for e in entries} == {os.path.join(td, "node_modules", "lib", "y.js")}
+        assert skipped == 0, skipped
+
+        # --- overlapping roots: every file exactly once ---
+        for roots in ([td, td], [td, os.path.join(td, "vis")], [os.path.join(td, "vis"), td]):
+            entries, _ = scan(roots, set())
+            paths = [e.path for e in entries]
+            assert len(paths) == len(set(paths)) == len(expected), paths
+
+        # --- a root that is a file: recorded once, no matter how often listed ---
+        entries, _ = scan([vis, vis], set())
+        assert {e.path for e in entries} == {vis} and len(entries) == 1
+
+        # --- missing root: counted as skipped ---
+        entries, skipped = scan([os.path.join(td, "nope")], set())
+        assert entries == [] and skipped == 1
+
+        # --- cancellation: a pre-set flag stops before any directory is scanned ---
+        cancel = threading.Event()
+        cancel.set()
+        entries, _ = scan([td], set(), cancel_flag=cancel)
+        assert entries == [], entries
+
+        # --- a raising progress callback must never crash the scan ---
+        def bad_cb(files_found: int, current_dir: str) -> None:
+            raise RuntimeError("boom")
+
+        entries, _ = scan([td], set(), progress_cb=bad_cb)
+        assert {e.path for e in entries} == expected
+
+        # --- symlinks: never followed; a symlink root is skipped ---
+        entries, skipped = scan([os.path.join(td, "dirlink")], set())
+        assert entries == [] and skipped == 1, (entries, skipped)
+
+        # --- Linux virtual filesystems are never scanned ---
+        if sys.platform.startswith("linux"):
+            entries, skipped = scan(["/proc"], set())
+            assert entries == [] and skipped == 1
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Scan a folder for files.")
-    parser.add_argument("folder", help="Folder to scan")
+    parser.add_argument(
+        "folder", nargs="?", help="Folder to scan (omit it to run the self-test)"
+    )
     parser.add_argument(
         "--exclude",
         nargs="*",
@@ -275,6 +400,11 @@ if __name__ == "__main__":
         help="Directory names to exclude (basename match)",
     )
     args = parser.parse_args()
+
+    if args.folder is None:
+        _selftest()
+        print("SCANNER SELFTEST OK")
+        sys.exit(0)
 
     start = time.monotonic()
 

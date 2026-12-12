@@ -62,6 +62,34 @@ MAX_SOURCES = 3
 
 _STRICT = re.compile(rb"[^\s\"'()<>=,;|\[\]{}`]+")
 _LOOSE = re.compile(rb"[^\"'()<>=,;|\[\]{}`/\r\n]+")
+# A loose (space-containing) segment only counts as a file name when it ends
+# in an extension-like tail. Without this, every sentence fragment with
+# spaces ("bare a.txt here") was indexed as a name: false-positive-prone.
+# The cost: a spaced file name WITHOUT an extension ("Project Plan") is no
+# longer found by the loose pass — acceptable, the strict pass still covers
+# slash-free single tokens.
+_EXT_TAIL = re.compile(rb"\.[A-Za-z0-9]{1,8}$")
+
+# --- per-process caches ----------------------------------------------------
+# trace_files builds a fresh TraceContext per click, so the expensive walks
+# (symlink/hard-link search over the whole root, the text-file name index)
+# used to run again for EVERY trace. They are cached per process, keyed by
+# the inputs the result depends on, plus a cheap mtime/size stamp of the
+# walked folders so a changed folder invalidates its entry. The stamp only
+# sees DIRECT children of the folders (a deep edit does not change their
+# mtime), so a cached walk is a short-lived snapshot, not a live index.
+# Worst case under two concurrent traces: both walk once and one result
+# wins; values are fully built before they enter the cache.
+_LINK_CACHE: dict[tuple, tuple] = {}
+_INDEX_CACHE: dict[tuple, tuple] = {}
+_CACHE_MAX = 64  # entries per cache; a session traces few folders
+
+
+def _cache_put(cache: dict, key, value) -> None:
+    """Store a cache entry, clearing the cache when it overflows (_CACHE_MAX)."""
+    if len(cache) >= _CACHE_MAX:
+        cache.clear()
+    cache[key] = value
 
 
 def _ev(kind: str, strength: str, detail: str, source: Optional[str] = None) -> dict:
@@ -107,8 +135,8 @@ class _Index:
                 if b"/" in token:
                     self._add(self.pathlike, key, source)
         for m in _LOOSE.finditer(data):  # names that contain spaces
-            seg = m.group().strip()
-            if b" " in seg and 3 <= len(seg) <= 255:
+            seg = m.group().strip().rstrip(b".:!?")
+            if b" " in seg and 3 <= len(seg) <= 255 and _EXT_TAIL.search(seg):
                 self._add(self.plain, seg.decode("utf-8", "ignore"), source)
 
 
@@ -132,7 +160,6 @@ class TraceContext:
         ]
         self._open: Optional[dict] = None
         self._mapped: dict[str, set] = {}
-        self._links: Optional[tuple] = None
         self._indexes: dict[str, _Index] = {}
         self._git: dict[str, Optional[set]] = {}
         self._git_dir_cache: dict[str, Optional[str]] = {}
@@ -195,11 +222,42 @@ class TraceContext:
 
     # --- symlinks and hard links -----------------------------------------
 
+    @staticmethod
+    def _folder_stamps(folders) -> tuple:
+        """Cheap validity stamp for a cached walk: (path, mtime_ns, size) per
+        folder. Catches changes to a folder's DIRECT children only; deeper
+        edits are invisible until the stamp is re-checked (documented
+        staleness window of the per-process caches)."""
+        stamps = []
+        for folder in folders:
+            try:
+                st = os.stat(folder)
+                stamps.append((folder, st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append((folder, None, None))
+        return tuple(stamps)
+
     def _link_maps(self) -> tuple:
-        if self._links is not None:
-            return self._links
+        """(symlinks, hardlinks) found under the scan roots.
+
+        Expensive: two stats per entry over the ENTIRE scan root (up to
+        WALK_CAP entries), so the result is cached per process keyed by the
+        walked folders plus an mtime/size stamp. Only COMPLETE walks are
+        cached (a cancelled trace must not poison the cache); the truncation
+        note travels with the cached result and is re-added per context.
+        """
+        walk_roots = tuple(self.roots) + tuple(self._extra_link_roots)
+        stamp = self._folder_stamps(walk_roots)
+        hit = _LINK_CACHE.get(walk_roots)
+        if hit is not None and hit[0] == stamp:
+            symlinks, hardlinks, note = hit[1]
+            if note:
+                self.notes.append(note)
+            return symlinks, hardlinks
+
         symlinks: dict[str, list[str]] = {}
         hardlinks: dict[tuple, list[str]] = {}
+        note: Optional[str] = None
         count = 0
         stack = list(self.roots) + list(self._extra_link_roots)
         while stack and not self.cancelled():
@@ -212,9 +270,10 @@ class TraceContext:
                 for entry in it:
                     count += 1
                     if count > WALK_CAP:
-                        self.notes.append(
+                        note = (
                             f"symlink search stopped after {WALK_CAP} entries (incomplete)"
                         )
+                        self.notes.append(note)
                         stack.clear()
                         break
                     try:
@@ -236,8 +295,10 @@ class TraceContext:
                                 hardlinks.setdefault((st.st_dev, st.st_ino), []).append(entry.path)
                     except OSError:
                         continue
-        self._links = (symlinks, hardlinks)
-        return self._links
+        if self.cancelled():
+            return symlinks, hardlinks  # partial walk: usable now, never cached
+        _cache_put(_LINK_CACHE, walk_roots, (stamp, (symlinks, hardlinks, note)))
+        return symlinks, hardlinks
 
     # --- packages ----------------------------------------------------------
 
@@ -330,11 +391,23 @@ class TraceContext:
         return top
 
     def _index_for(self, top: str) -> _Index:
+        """Names mentioned inside the text files below `top`.
+
+        Expensive: walks the folder and reads up to MAX_INDEX_BYTES through
+        two regex passes, so completed indexes are cached per process keyed
+        by (top, shallow) plus an mtime/size stamp of `top`. A cancelled
+        (partial) index is reused inside this context only, never cached.
+        """
         if top in self._indexes:
             return self._indexes[top]
+        shallow = self._too_broad(top)  # e.g. the home folder: own files only
+        key = (top, shallow)
+        stamp = self._folder_stamps((top,))
+        hit = _INDEX_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
         index = _Index()
         total = 0
-        shallow = self._too_broad(top)  # e.g. the home folder: own files only
         for dirpath, dirnames, filenames in os.walk(top):
             dirnames[:] = [] if shallow else [d for d in dirnames if d not in SKIP_DIRS]
             for name in filenames:
@@ -362,6 +435,8 @@ class TraceContext:
                 continue
             break
         self._indexes[top] = index
+        if not self.cancelled():
+            _cache_put(_INDEX_CACHE, key, (stamp, index))
         return index
 
     # --- the trace itself ---------------------------------------------------
@@ -453,6 +528,11 @@ def trace_files(
 
     progress_cb(done, total, path) is called after each file. On cancel the
     result holds the files traced so far.
+
+    Every call builds a fresh TraceContext, but the two expensive walks
+    (symlink/hard-link search, name index) are cached per process, keyed by
+    the walked folders plus an mtime/size stamp (_LINK_CACHE / _INDEX_CACHE),
+    so repeated traces of the same folders reuse them.
     """
     paths = list(dict.fromkeys(paths))
     ctx = TraceContext(roots, cancel_flag, extra_link_roots)
@@ -574,6 +654,23 @@ if __name__ == "__main__":
         assert strongest(res[icon]) == "fuzzy" and strongest(res[plain]) == "none"
         assert strongest(res[real_link_target]) == "hard"
         assert summarize(res[plain]) == "no evidence found"
+
+        # --- per-process caches: repeated traces reuse the expensive walks ---
+        ctx1 = TraceContext(roots=[tmp], extra_link_roots=[])
+        links1 = ctx1._link_maps()
+        assert len(_LINK_CACHE) == 1, list(_LINK_CACHE)
+        ctx2 = TraceContext(roots=[tmp], extra_link_roots=[])
+        links2 = ctx2._link_maps()
+        assert links2[0] is links1[0] and links2[1] is links1[1], "the walk must be reused"
+        # the name index is cached the same way (across TraceContexts)
+        top = ctx2._search_top(real_link_target)
+        idx1 = ctx2._index_for(top)
+        ctx3 = TraceContext(roots=[tmp], extra_link_roots=[])
+        assert ctx3._index_for(top) is idx1, "the index must be reused"
+        # stamp invalidation: changing a DIRECT child of the root re-walks it
+        write("cache_probe.txt")
+        links3 = ctx2._link_maps()
+        assert links3[0] is not links1[0], "a changed folder must invalidate the cached walk"
 
         # safe_entries: hard -> file, fuzzy -> folder (or file when too wide)
         files, folders = safe_entries(res, roots=[tmp])

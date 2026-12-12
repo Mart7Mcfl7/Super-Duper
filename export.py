@@ -26,43 +26,76 @@ def _safe_cell(text: str) -> str:
     return text
 
 
+def _format_mtime(mtime: float) -> str:
+    """Local time "YYYY-MM-DD HH:MM:SS" for the CSV's modified column.
+
+    datetime.fromtimestamp raises ValueError for out-of-range timestamps
+    (before year 1 or after year 9999 — exotic mtimes from odd filesystems
+    do occur). The docstring of export_csv promises only OSError, so an
+    out-of-range value is clamped to the datetime range instead of failing
+    the whole export over one row.
+    """
+    try:
+        dt = datetime.fromtimestamp(mtime)
+    except (ValueError, OverflowError, OSError):
+        dt = datetime.min if mtime < 0 else datetime.max
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def export_csv(groups: list[dict], path: str) -> int:
     """Write duplicate groups to a CSV file.
 
     groups use the display shape {"title", "size", "files": [{"name", "size",
     "folder", "mtime"}]}. One row per file; group is the 1-based group number;
     full_path = os.path.join(folder, name); modified is local time
-    "YYYY-MM-DD HH:MM:SS". Returns the number of file rows written.
-    Lets OSError propagate.
+    "YYYY-MM-DD HH:MM:SS" (an out-of-range mtime is clamped to the datetime
+    range, see _format_mtime). The file is written to a temp file next to
+    `path` and renamed into place, so a failed write never leaves a
+    half-written CSV behind. Returns the number of file rows written.
+    Lets OSError from the write propagate.
     """
     rows = 0
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "group",
-            "group_size_bytes",
-            "name",
-            "size_bytes",
-            "folder",
-            "full_path",
-            "modified",
-        ])
-        for i, group in enumerate(groups, start=1):
-            for file_ in group.get("files", []):
-                full_path = os.path.join(file_["folder"], file_["name"])
-                modified = datetime.fromtimestamp(file_["mtime"]).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                )
-                writer.writerow([
-                    i,
-                    group["size"],
-                    _safe_cell(file_["name"]),
-                    file_["size"],
-                    _safe_cell(file_["folder"]),
-                    _safe_cell(full_path),
-                    modified,
-                ])
-                rows += 1
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=".export-", suffix=".csv")
+    try:
+        # mkstemp creates the temp file 0600; give it the usual umask
+        # permissions so the export is not more private than every other
+        # file the app writes.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp_name, 0o666 & ~umask)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "group",
+                "group_size_bytes",
+                "name",
+                "size_bytes",
+                "folder",
+                "full_path",
+                "modified",
+            ])
+            for i, group in enumerate(groups, start=1):
+                for file_ in group.get("files", []):
+                    full_path = os.path.join(file_["folder"], file_["name"])
+                    writer.writerow([
+                        i,
+                        group["size"],
+                        _safe_cell(file_["name"]),
+                        file_["size"],
+                        _safe_cell(file_["folder"]),
+                        _safe_cell(full_path),
+                        _format_mtime(file_["mtime"]),
+                    ])
+                    rows += 1
+        os.replace(tmp_name, path)  # atomic: the old file stays until this line
+    except BaseException:
+        # A failed write leaves no half-file at `path` and no temp behind.
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
     return rows
 
 
@@ -118,4 +151,39 @@ if __name__ == "__main__":
         with open(path, "r", encoding="utf-8-sig", newline="") as f:
             names = [r[2] for r in list(csv.reader(f))[1:]]
         assert names == ["'=cmd|x.txt", "'+1.txt", "'-2.txt", "'@sum.txt", "safe.txt"], names
+
+        # A failed write is atomic: the previous file survives untouched and
+        # no temp file is left behind.
+        before = open(path, "r", encoding="utf-8-sig", newline="").read()
+        broken = [
+            {
+                "title": "broken",
+                "size": 1,
+                "files": [{"name": "n.txt", "folder": "/tmp/c"}],  # no size/mtime
+            }
+        ]
+        try:
+            export_csv(broken, path)
+            raise AssertionError("expected the incomplete row to raise")
+        except KeyError:
+            pass
+        assert open(path, "r", encoding="utf-8-sig", newline="").read() == before
+        assert not [n for n in os.listdir(tmpdir) if n.startswith(".export-")], os.listdir(tmpdir)
+
+        # An out-of-range mtime is clamped instead of raising ValueError.
+        far = [
+            {
+                "title": "far",
+                "size": 1,
+                "files": [
+                    {"name": "old.txt", "size": 1, "folder": "/tmp", "mtime": -1e12},
+                    {"name": "future.txt", "size": 1, "folder": "/tmp", "mtime": 1e12},
+                ],
+            }
+        ]
+        export_csv(far, path)
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))[1:]
+        assert rows[0][6] == "0001-01-01 00:00:00", rows[0][6]
+        assert rows[1][6] == "9999-12-31 23:59:59", rows[1][6]
     print("EXPORT SELFTEST OK")

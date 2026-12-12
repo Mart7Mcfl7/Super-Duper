@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
@@ -15,9 +14,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+import util
 import videos
-from compare_dialog import compare_paths, paths_from_selection
-from music_dialog import _fmt_length, _fmt_size
+from compare_dialog import compare_paths
+from music_dialog import _fmt_length
+from review_base import ReviewDialog
 
 INTRO = (
     "Each group is the same video saved more than once: re-encoded, resized, recompressed "
@@ -36,7 +37,7 @@ def _fmt_resolution(f: dict) -> str:
     return f"{f['width']} x {f['height']}" if f.get("width") else ""
 
 
-class VideosDialog(QDialog):
+class VideosDialog(ReviewDialog):
     """Lists same-video groups; the caller trashes selected_paths() on accept."""
 
     def __init__(self, groups: list, parent=None) -> None:
@@ -99,7 +100,8 @@ class VideosDialog(QDialog):
                 child = QTreeWidgetItem([
                     ("★ " if star else "") + f["name"],
                     f"{1 - f['bits'] / videos.HASH_BITS:.0%}",
-                    _fmt_length(f["duration"]), _fmt_resolution(f), _fmt_size(f["size"]), f["folder"],
+                    _fmt_length(f["duration"]), _fmt_resolution(f), util.format_size(f["size"]),
+                    f["folder"],
                 ])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)           # nothing is selected for the user
@@ -116,37 +118,6 @@ class VideosDialog(QDialog):
         self._tree.expandAll()
         self._tree.blockSignals(False)
         self._update_buttons()
-
-    def _children(self):
-        for i in range(self._tree.topLevelItemCount()):
-            top = self._tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                yield top.child(j)
-
-    def _select_non_keepers(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked if child.data(1, Qt.UserRole) else Qt.Checked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def _clear(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def selected_paths(self) -> set:
-        return {c.data(0, Qt.UserRole) for c in self._children() if c.checkState(0) == Qt.Checked}
-
-    def _update_buttons(self) -> None:
-        n = len(self.selected_paths())
-        self._trash_btn.setEnabled(n > 0)
-        self._trash_btn.setText(f"Move selected to Trash ({n})..." if n else "Move selected to Trash...")
-
-    def _compare_selected(self) -> None:
-        compare_paths(self, paths_from_selection(self._tree, Qt.UserRole))
 
     def _on_double_click(self, item, column) -> None:
         """Double-click compares the row's whole group side by side."""

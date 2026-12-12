@@ -8,13 +8,10 @@ information only: they are different parts, so they have no tick boxes.
 
 from __future__ import annotations
 
-import os
-
 from PySide6.QtCore import QSize, QTimer, Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
@@ -28,8 +25,10 @@ from PySide6.QtWidgets import (
 
 import meshpreview
 import models
-from compare_dialog import compare_paths, paths_from_selection
-from music_dialog import _fmt_size
+import renderer
+import util
+from compare_dialog import compare_paths
+from review_base import ReviewDialog
 
 INTRO = (
     "Each group is the same 3D model saved more than once: re-exported, repaired, moved, "
@@ -60,7 +59,7 @@ def _level_name(value: float) -> str:
     return best[0] if abs(best[1] - value) < 0.0051 else "custom"
 
 
-class ModelsDialog(QDialog):
+class ModelsDialog(ReviewDialog):
     """Lists same-model groups; the caller trashes selected_paths() on accept."""
 
     def __init__(self, result: dict, parent=None) -> None:
@@ -169,7 +168,7 @@ class ModelsDialog(QDialog):
             for f in g["files"]:
                 child = QTreeWidgetItem([
                     f["name"], f"{f['alike']:.1%}", f"{f['tris']:,}", _fmt_dims(f["dims"]),
-                    _fmt_volume(f["volume"]), _fmt_size(f["size"]), f["folder"],
+                    _fmt_volume(f["volume"]), util.format_size(f["size"]), f["folder"],
                 ])
                 child.setData(0, Qt.UserRole, f["path"])
                 child.setToolTip(0, f["path"])
@@ -200,7 +199,15 @@ class ModelsDialog(QDialog):
         self._timer.start()
 
     def _load_some_thumbs(self) -> None:
-        """Draw a few thumbnails at a time so a long list never freezes the window."""
+        """Draw a few thumbnails at a time so a long list never freezes the window.
+
+        Through renderer.service("thumb") - the SAME draw process and disk cache the
+        main window's list thumbnails use, so a model drawn once here is instant
+        everywhere else (and vice versa); the old direct meshpreview.render_file call
+        bypassed both and redrew on every open. A big model on a network share is only
+        drawn from the cache, the same politeness as the list lane in thumbs.py.
+        """
+        service = renderer.service("thumb")
         for _ in range(3):
             if not self._pending:
                 self._timer.stop()
@@ -208,10 +215,11 @@ class ModelsDialog(QDialog):
             item = self._pending.pop()
             try:
                 path = item.data(0, Qt.UserRole)
-                drawn = meshpreview.render_file(path, THUMB * 2, meshpreview.THUMB_BUDGET)
+                drawn = service.render(path, THUMB * 2, meshpreview.THUMB_BUDGET,
+                                       cache_only=renderer.is_big_network_model(path))
                 if drawn is None:
                     continue
-                icon = QIcon(QPixmap.fromImage(drawn[0]).scaled(
+                icon = QIcon(QPixmap.fromImage(QImage.fromData(drawn[0], "PNG")).scaled(
                     THUMB, THUMB, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                 self._thumbs[path] = icon
                 item.setIcon(0, icon)
@@ -219,12 +227,9 @@ class ModelsDialog(QDialog):
                 pass  # the row was removed by a re-group
 
     # --- selection ---
-
-    def _children(self):
-        for i in range(self._tree.topLevelItemCount()):
-            top = self._tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                yield top.child(j)
+    # (the base class provides _children, _select_non_keepers, _clear, selected_paths,
+    #  _update_buttons and _compare_selected; this dialog keeps its ticks in _checked
+    #  so they survive a re-group, hence the two overrides below)
 
     def _on_item_changed(self, item, _column) -> None:
         path = item.data(0, Qt.UserRole)
@@ -233,24 +238,12 @@ class ModelsDialog(QDialog):
         self._update_buttons()
 
     def _clear(self) -> None:
+        """Also forget the ticks kept across rebuilds (the base only unchecks rows)."""
         self._checked.clear()
-        self._tree.blockSignals(True)
-        for child in self._children():
-            if child.flags() & Qt.ItemIsUserCheckable:
-                child.setCheckState(0, Qt.Unchecked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
+        super()._clear()
 
     def selected_paths(self) -> set:
         return set(self._checked)
-
-    def _update_buttons(self) -> None:
-        n = len(self._checked)
-        self._trash_btn.setEnabled(n > 0)
-        self._trash_btn.setText(f"Move selected to Trash ({n})..." if n else "Move selected to Trash...")
-
-    def _compare_selected(self) -> None:
-        compare_paths(self, paths_from_selection(self._tree, Qt.UserRole))
 
     def _on_double_click(self, item, column) -> None:
         """Double-click compares the row's whole group side by side."""

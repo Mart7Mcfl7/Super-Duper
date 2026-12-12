@@ -14,11 +14,14 @@ from typing import Callable, Optional
 
 import blake3
 
-from scanner import FileEntry, scan
-from matching import group_by_exact_name, filter_by_size
+from scanner import FileEntry  # scan is only used by the self-test below
 
 HASH_BACKEND = "blake3"
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
+# The quick check also samples MIDDLE_SAMPLES chunks between head and tail, for
+# files above MIDDLE_MIN_SIZE (so the chunks never overlap the head or tail).
+MIDDLE_SAMPLES = 6
+MIDDLE_MIN_SIZE = 1024 * 1024
 
 
 def partial_hash(path: str, size: int, sample: int = 65536) -> str:
@@ -40,6 +43,15 @@ def partial_hash(path: str, size: int, sample: int = 65536) -> str:
         else:
             head = f.read(sample)
             h.update(head)
+            # Evenly spaced chunks from the middle: two different files that
+            # share a header and a trailer (same-size archives, re-encoded
+            # media with a common container) are told apart here instead of
+            # costing two full reads. Offsets depend only on the size, so
+            # identical files always sample identical bytes.
+            if size > MIDDLE_MIN_SIZE:
+                for k in range(1, MIDDLE_SAMPLES + 1):
+                    f.seek(sample + (size - 3 * sample) * k // (MIDDLE_SAMPLES + 1))
+                    h.update(f.read(sample))
             f.seek(size - sample)
             tail = f.read(sample)
             h.update(tail)
@@ -74,10 +86,15 @@ def group_all_by_size(
 
 
 def _safe_hash(hash_fn: Callable[[FileEntry], str], entry: FileEntry) -> Optional[str]:
-    """Run hash_fn, returning None on OSError/PermissionError."""
+    """Run hash_fn, returning None when the file cannot be read (OSError).
+
+    PermissionError and FileNotFoundError are OSErrors, so one except covers
+    "file unreadable". Anything ELSE is a coding bug, not a file problem: it
+    is deliberately NOT swallowed here (see _parallel_hash).
+    """
     try:
         return hash_fn(entry)
-    except (OSError, PermissionError):
+    except OSError:
         return None
 
 
@@ -117,10 +134,11 @@ def _parallel_hash(
             done_futs, _ = wait(list(futures), return_when=FIRST_COMPLETED)
             for fut in done_futs:
                 entry = futures.pop(fut)
-                try:
-                    h = fut.result()
-                except Exception:
-                    h = None
+                # _safe_hash already turned unreadable files into None.
+                # Anything else reaching here is a coding bug (a broken
+                # hash_fn, not a broken file), so it propagates instead of
+                # being counted as "errors" forever like a permissions error.
+                h = fut.result()
                 if h is None:
                     stats["errors"] += 1
                 else:
@@ -152,7 +170,9 @@ def find_duplicates(
     """Find exact duplicate files within size-grouped batches.
 
     Each value in size_groups is a list of FileEntry that already share a size
-    (accepts both {(name, size): [...]} and {size: [...]} shapes).
+    (accepts both {(name, size): [...]} and {size: [...]} shapes). The groups
+    must be disjoint (each path in at most one group); a path listed twice
+    raises ValueError instead of silently losing its first group.
     Hard-link duplicates are removed before hashing. Files are partial-hashed
     first; sub-groups with fewer than 2 files are dropped, then survivors are
     full-hashed. Returns (groups keyed by full hash hexdigest, stats).
@@ -195,6 +215,14 @@ def find_duplicates(
     path_to_group: dict[str, int] = {}
     for group_index, deduped in enumerate(prepared):
         for entry in deduped:
+            # path_to_group is a last-wins dict: a path listed in two groups
+            # would silently lose its first group (its partial hash would be
+            # attributed to the wrong group). Fail loudly instead.
+            if entry.path in path_to_group:
+                raise ValueError(
+                    f"size groups must be disjoint; {entry.path} appears in "
+                    f"two of them"
+                )
             flat.append(entry)
             path_to_group[entry.path] = group_index
     total_partial = len(flat)
@@ -240,6 +268,11 @@ def find_duplicates(
 
 
 if __name__ == "__main__":
+    # scan and the matcher helpers are used by NOTHING but this self-test,
+    # so they stay out of the module's import surface (agent B owns matching).
+    from scanner import scan
+    from matching import group_by_exact_name, filter_by_size
+
     testdata = Path(__file__).parent / "testdata"
     entries, skipped = scan([str(testdata)], set())
 
@@ -304,5 +337,39 @@ if __name__ == "__main__":
     b_paths = {rel(f.path) for members in groups_b.values() for f in members}
     assert not any("large_pair" in p for p in b_paths)
     assert not any("empty.txt" in p for p in b_paths)
+
+    # Quick check: same size, same head, same tail, different middle -> the
+    # partial hashes differ, so the pair never reaches the full read.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _n = 4 * 1024 * 1024
+        _a, _b, _c = (os.path.join(_td, x) for x in ("a.bin", "b.bin", "c.bin"))
+        _base = bytearray(os.urandom(_n))
+        for _p, _mut in ((_a, None), (_b, None), (_c, _n // 2)):
+            _d = bytearray(_base)
+            if _mut is not None:
+                _d[_mut] ^= 0xFF
+            with open(_p, "wb") as _fh:
+                _fh.write(_d)
+        assert partial_hash(_a, _n) == partial_hash(_b, _n)       # identical files agree
+        # a byte flipped at a sampled offset is caught by the quick check
+        _off = 65536 + (_n - 3 * 65536) * 3 // (MIDDLE_SAMPLES + 1)
+        _d = bytearray(_base)
+        _d[_off] ^= 0xFF
+        with open(_c, "wb") as _fh:
+            _fh.write(_d)
+        assert partial_hash(_a, _n) != partial_hash(_c, _n), "middle sample missed"
+        _ents = [FileEntry(path=p, name=os.path.basename(p), size=_n, mtime=0.0) for p in (_a, _b, _c)]
+        _groups, _st = find_duplicates({_n: _ents})
+        assert [sorted(e.name for e in g) for g in _groups.values()] == [["a.bin", "b.bin"]], _groups
+        assert _st["full_hashed"] == 2, _st                       # c.bin was never fully read
+
+    # Overlapping size groups are refused (path_to_group would be last-wins).
+    first, second = entries[0], entries[1]
+    try:
+        find_duplicates({1: [first, second], 2: [second, first]})
+        raise AssertionError("expected ValueError for overlapping size groups")
+    except ValueError as exc:
+        assert "disjoint" in str(exc), exc
 
     print("\nALL SELF-TESTS PASSED")

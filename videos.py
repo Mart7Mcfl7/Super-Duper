@@ -15,14 +15,15 @@ Needs the optional packages av (PyAV, bundles FFmpeg) and numpy
 
 from __future__ import annotations
 
-import multiprocessing
 import os
-import sqlite3
+import struct
 import threading
-from concurrent.futures import ProcessPoolExecutor
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
-from grouping import cluster  # noqa: F401  (also used by this module's self-test)
+import poolrun
+from cache import SqliteCache
+from grouping import cluster
+from util import default_workers, popcount
 
 VERSION = 1
 SAMPLES = 8                  # frames sampled per video
@@ -46,10 +47,6 @@ VIDEO_EXTENSIONS = {
 
 def is_video(name: str) -> bool:
     return os.path.splitext(name)[1][1:].lower() in VIDEO_EXTENSIONS
-
-
-def default_workers() -> int:
-    return min(max((os.cpu_count() or 2) // 2, 2), 12)
 
 
 # --- fingerprinting ----------------------------------------------------------
@@ -128,53 +125,52 @@ def compute_one(path: str) -> tuple:
 # --- cache -------------------------------------------------------------------
 
 class VideoCache:
-    """SQLite cache of fingerprints, validated by size, mtime and algorithm version."""
+    """SQLite cache of fingerprints, validated by size, mtime and algorithm version.
+
+    Thin adapter over cache.SqliteCache (shared with the audio, picture and
+    model caches): one blob per file = a 24-byte header (informative-frame
+    mask, duration, width, height) + 8 bytes per sampled frame. An empty hash
+    section is the failure sentinel (a file av cannot read, remembered so it
+    is not retried until the file changes); a blob of any other length is a
+    truncated write and counts as a miss.
+    """
+
+    _HEAD = 24                           # struct.pack(">qdii", mask, dur, w, h)
+    _HASHES = SAMPLES * 8
 
     def __init__(self, path: str) -> None:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self._lock = threading.Lock()
-        with self._lock:
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS vid (path TEXT PRIMARY KEY, size INTEGER, "
-                "mtime REAL, ver INTEGER, mask INTEGER, dur REAL, w INTEGER, h INTEGER, hash BLOB)"
-            )
-            self._db.commit()
+        self._cache = SqliteCache(path, valid=self._valid)
+
+    @staticmethod
+    def _valid(blob: bytes) -> bool:
+        return len(blob) in (0, VideoCache._HEAD, VideoCache._HEAD + VideoCache._HASHES)
 
     def get(self, path: str, size: int, mtime: float):
         """(hashes, mask, duration, w, h) | (b"", 0, 0.0, 0, 0) for an unreadable file | None."""
-        with self._lock:
-            row = self._db.execute(
-                "SELECT size, mtime, ver, mask, dur, w, h, hash FROM vid WHERE path = ?", (path,)
-            ).fetchone()
-        if row is None or row[0] != size or abs(row[1] - mtime) > 0.001 or row[2] != VERSION:
+        blob = self._cache.get(path, size, mtime, VERSION)
+        if blob is None:
             return None
-        return bytes(row[7] or b""), row[3], row[4], row[5], row[6]
+        if len(blob) != self._HEAD + self._HASHES:
+            return b"", 0, 0.0, 0, 0                    # the failure sentinel
+        mask, dur, w, h = struct.unpack(">qdii", blob[:self._HEAD])
+        return blob[self._HEAD:], mask, dur, w, h
 
     def put_many(self, rows) -> None:
         """rows: (path, size, mtime, hashes, mask, duration, w, h)."""
-        data = [(p, s, m, VERSION, mask, dur, w, h, hb) for p, s, m, hb, mask, dur, w, h in rows]
-        with self._lock:
-            self._db.executemany("INSERT OR REPLACE INTO vid VALUES (?,?,?,?,?,?,?,?,?)", data)
-            self._db.commit()
+        self._cache.put_many(
+            (p, s, m, VERSION, struct.pack(">qdii", mask, dur, w, h) + hb)
+            for p, s, m, hb, mask, dur, w, h in rows
+        )
 
     def close(self) -> None:
-        with self._lock:
-            self._db.close()
+        self._cache.close()
+
+    def prune(self, live: Iterable[str]) -> int:
+        """Delete rows whose path is no longer in `live` (see cache.SqliteCache.prune)."""
+        return self._cache.prune(live)
 
 
 # --- matching ----------------------------------------------------------------
-
-def _popcount(a):
-    import numpy as np
-
-    if hasattr(np, "bitwise_count"):
-        return np.bitwise_count(a).astype(np.int16)
-    table = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    return table[a.view(np.uint8).reshape(a.shape + (8,))].sum(axis=-1).astype(np.int16)
-
 
 def find_matches(items: list, max_bits: float, cancel_flag=None, progress_cb=None) -> list:
     """items: dicts with "hashes" (64 bytes), "mask", "duration" and "ratio".
@@ -208,7 +204,7 @@ def find_matches(items: list, max_bits: float, cancel_flag=None, progress_cb=Non
             if idx.size:
                 both = (mask[idx] & mask[a])[:, None] >> bit_index[None, :] & 1   # frames with detail in both
                 count = both.sum(axis=1)
-                bits = _popcount(words[idx] ^ words[a])
+                bits = popcount(words[idx] ^ words[a])
                 mean = (bits * both).sum(axis=1) / np.maximum(count, 1)
                 good = (count >= MIN_INFORMATIVE) & (mean <= max_bits)
                 for j, m in zip(idx[good], mean[good]):
@@ -271,42 +267,26 @@ def find_video_duplicates(
                 todo.append(e)
             else:
                 info[e.path] = row
-        total = len(todo)
-        report("Sampling video frames", 0, total)
-        batch, done = [], 0
+        if cache:
+            cache.prune(e.path for e in files)     # rows of deleted files go; one table pass
 
-        def store(rows):
-            if cache and rows:
-                cache.put_many(rows)
+        def store(results):
+            if cache:
+                cache.put_many(
+                    (p, by_path[p].size, by_path[p].mtime, hb, mask, dur, w, h)
+                    for p, hb, mask, dur, w, h, _err in results
+                )
 
         def accept(result):
-            nonlocal done
-            path, hashes, mask, duration, width, height, _err = result
-            info[path] = (hashes, mask, duration, width, height)
-            e = by_path[path]
-            batch.append((path, e.size, e.mtime, hashes, mask, duration, width, height))
-            done += 1
-            if done % 5 == 0 or done == total:
-                report("Sampling video frames", done, total)
-            if len(batch) >= 50:
-                store(batch[:])
-                batch.clear()
+            path, hb, mask, dur, w, h, _err = result
+            info[path] = (hb, mask, dur, w, h)
 
-        if workers and total > 8:
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(workers, mp_context=ctx) as pool:
-                for result in pool.map(compute_one, [e.path for e in todo], chunksize=2):
-                    accept(result)
-                    if cancelled():
-                        pool.shutdown(wait=True, cancel_futures=True)
-                        break
-        else:
-            for e in todo:
-                accept(compute_one(e.path))
-                if cancelled():
-                    break
-        store(batch)
-        if cancelled():
+        if poolrun.run(
+            [e.path for e in todo], compute_one, accept, store,
+            workers=workers, chunksize=2, pool_min=8,
+            batch_size=50, report_every=5,
+            phase="Sampling video frames", report=report, cancel_flag=cancel_flag,
+        ):
             return []
     finally:
         if cache:
@@ -324,7 +304,7 @@ def find_video_duplicates(
         return []
 
     groups = []
-    for members in cluster(len(items), edges):
+    for members in cluster(len(items), edges, min_size=2):   # one-file groups have nothing to compare
         fdicts = []
         for i in sorted(members, key=lambda k: usable[k].path):
             e = usable[i]
@@ -428,6 +408,10 @@ if __name__ == "__main__":
         # clustering: A~B and B~C link up, but C is not a match for A, so it must not join A's group
         groups_idx = cluster(4, [(0, 1, 3.0), (1, 2, 3.0), (2, 3, 3.0)])
         assert not any({0, 2} <= set(g) for g in groups_idx), groups_idx
+        # the videos search never shows a one-file group: stranded nodes are dropped
+        assert cluster(5, [(1, 2, 3.0), (1, 3, 3.0), (1, 4, 3.0)], min_size=2) == [[1, 2]]
+        for sens in SENSITIVITY.values():
+            assert all(len(g["files"]) >= 2 for g in find_video_duplicates(entries, workers=0, max_bits=sens))
         # sideways storage: a frame stored rotated hashes like the upright one once turned back
         rnd = np.random.default_rng(5)
         upright = (rnd.random((64, 64)) * 255).astype(np.uint8)

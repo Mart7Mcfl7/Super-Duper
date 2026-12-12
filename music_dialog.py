@@ -8,7 +8,6 @@ from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
@@ -20,7 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 import audio
-from compare_dialog import compare_paths, paths_from_selection
+import util
+from review_base import ReviewDialog
 
 INTRO = (
     "Each group is the same music in several files. 'Identical audio' means the sound "
@@ -34,15 +34,6 @@ INTRO = (
 )
 
 
-def _fmt_size(n: int) -> str:
-    value = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{n} B"
-
-
 def _fmt_length(seconds: float) -> str:
     seconds = int(round(seconds or 0))
     return f"{seconds // 60}:{seconds % 60:02d}" if seconds else ""
@@ -54,7 +45,7 @@ def _fmt_rate(info: dict) -> str:
     return f"{info['bitrate']} kbps" if info.get("bitrate") else ""
 
 
-class MusicDialog(QDialog):
+class MusicDialog(ReviewDialog):
     """Lists duplicate-music groups; the caller trashes selected_paths() on accept."""
 
     def __init__(self, groups: list, parent=None) -> None:
@@ -134,7 +125,7 @@ class MusicDialog(QDialog):
                     star + f["name"], info.get("format", ""), _fmt_rate(info),
                     _fmt_length(info.get("duration", 0)),
                     " - ".join(x for x in (info.get("artist"), info.get("title")) if x),
-                    info.get("album", ""), _fmt_size(f["size"]), f["folder"],
+                    info.get("album", ""), util.format_size(f["size"]), f["folder"],
                 ])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)          # nothing is selected for the user
@@ -153,43 +144,11 @@ class MusicDialog(QDialog):
         self._count.setText(f"  {len(shown)} of {len(self.groups)} groups")
         self._update_buttons()
 
-    def _children(self):
-        for i in range(self._tree.topLevelItemCount()):
-            top = self._tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                yield top.child(j)
-
-    def _select_non_keepers(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked if child.data(1, Qt.UserRole) else Qt.Checked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def _clear(self) -> None:
-        self._tree.blockSignals(True)
-        for child in self._children():
-            child.setCheckState(0, Qt.Unchecked)
-        self._tree.blockSignals(False)
-        self._update_buttons()
-
-    def selected_paths(self) -> set:
-        """Paths of the ticked rows (only groups currently shown)."""
-        return {c.data(0, Qt.UserRole) for c in self._children() if c.checkState(0) == Qt.Checked}
-
     def selected_has_tune_groups(self) -> bool:
         """True if any ticked file belongs to a 'same tune' (by ear) group."""
         selected = self.selected_paths()
         return any(g["kind"] == "tune" and any(f["path"] in selected for f in g["files"])
                    for g in self.groups)
-
-    def _update_buttons(self) -> None:
-        n = len(self.selected_paths())
-        self._trash_btn.setEnabled(n > 0)
-        self._trash_btn.setText(f"Move selected to Trash ({n})..." if n else "Move selected to Trash...")
-
-    def _compare_selected(self) -> None:
-        compare_paths(self, paths_from_selection(self._tree, Qt.UserRole))
 
     def _on_double_click(self, item, column) -> None:
         """Play the file in the default player (audio files only, never programs)."""

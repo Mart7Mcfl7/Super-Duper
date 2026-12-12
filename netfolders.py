@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from typing import Optional
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -43,13 +44,30 @@ def shortcut_paths(gvfs: Optional[str] = None) -> list[str]:
 
 _NETWORK_FS = ("cifs", "smb3", "smbfs", "nfs", "nfs4", "afs", "ncpfs", "fuse.sshfs", "fuse.gvfsd-fuse",
                "fuse.rclone", "davfs", "fuse.davfs2", "9p")
+
+# The mount table is read from /proc and cached, but NOT frozen forever: a
+# share mounted after the first use must become visible (it used to need an
+# app restart). Invalidation is a TTL — cheap (one /proc/self/mounts read per
+# TTL at most) and it also catches mounts done OUTSIDE the app (file manager)
+# — plus an explicit refresh right after try_mount, so a share mounted through
+# the app is seen immediately.
+MOUNT_CACHE_TTL = 30.0  # seconds
 _mounts_cache: Optional[list] = None
+_mounts_cached_at: float = 0.0
+
+
+def _invalidate_mounts() -> None:
+    """Drop the cached mount table (call after anything that could mount)."""
+    global _mounts_cache, _mounts_cached_at
+    _mounts_cache = None
+    _mounts_cached_at = 0.0
 
 
 def _mount_table() -> list:
-    """[(mount point, filesystem type)], longest mount point first (read once)."""
-    global _mounts_cache
-    if _mounts_cache is None:
+    """[(mount point, filesystem type)], longest mount point first (cached)."""
+    global _mounts_cache, _mounts_cached_at
+    now = time.monotonic()
+    if _mounts_cache is None or now - _mounts_cached_at >= MOUNT_CACHE_TTL:
         rows = []
         try:
             with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
@@ -60,6 +78,7 @@ def _mount_table() -> list:
         except OSError:
             pass
         _mounts_cache = sorted(rows, key=lambda r: -len(r[0]))
+        _mounts_cached_at = now
     return _mounts_cache
 
 
@@ -149,6 +168,10 @@ def try_mount(url: str, timeout: float = 25.0) -> bool:
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return False
+    finally:
+        # A mount attempt may have changed the world (success or failure):
+        # refresh the cached mount table so is_network_path sees it at once.
+        _invalidate_mounts()
     return done.returncode == 0
 
 
@@ -178,6 +201,19 @@ if __name__ == "__main__":
         assert not is_network_path(td + "/a.stl"), "a local temp file is not network"
         sc = shortcut_paths(gvfs=g)
         assert g in sc and any("smb-share" in s for s in sc), sc
+
+        # the mount table is cached but NOT frozen: a fresh cache is reused,
+        # an expired TTL and an explicit invalidation force a re-read, so a
+        # share mounted later (by this app or the file manager) becomes seen.
+        _mounts_cache = [("fake-mount", "ext4")]
+        _mounts_cached_at = time.monotonic()
+        assert _mount_table() == [("fake-mount", "ext4")], "fresh cache must be reused"
+        _mounts_cached_at -= MOUNT_CACHE_TTL + 1
+        assert ("fake-mount", "ext4") not in _mount_table(), "expired TTL must re-read"
+        _mounts_cache = [("fake-mount", "ext4")]
+        _mounts_cached_at = time.monotonic()
+        _invalidate_mounts()
+        assert ("fake-mount", "ext4") not in _mount_table(), "invalidation must re-read"
     finally:
         import shutil as _sh
         _sh.rmtree(td, ignore_errors=True)

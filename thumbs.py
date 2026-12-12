@@ -20,6 +20,14 @@ THUMB_SIZE = 72
 MAX_PIXELS = 120_000_000
 MAX_FILE_BYTES = 200 * 1024 * 1024
 
+# WHY a thumbnail is absent - carried as the third argument of
+# ThumbEmitter.done. The GUI words each one differently: "too big to bother"
+# must not read as "damaged" (it conflated two very different situations).
+# "" means the thumbnail was drawn.
+TOO_BIG = "too-big"             # skipped: more than MAX_PIXELS (a decode would be huge)
+TOO_BIG_FILE = "too-big-file"   # skipped: more than MAX_FILE_BYTES on disk
+BROKEN = "broken"               # could not be decoded / drawn
+
 _formats: set[str] | None = None
 
 
@@ -49,7 +57,9 @@ def has_thumbnail(path: str) -> bool:
 class ThumbEmitter(QObject):
     """Lives in the main thread; tasks emit through it from worker threads."""
 
-    done = Signal(str, QImage)  # path, thumbnail (null image = could not load)
+    # path, thumbnail (null image = absent), reason: "" when drawn, else one
+    # of TOO_BIG / TOO_BIG_FILE / BROKEN (see the constants above).
+    done = Signal(str, QImage, str)
     skipped = Signal(str)       # path: not drawn (scrolled away); try again when it is on screen
     deferred = Signal(str)      # path: a big model on a network share; its thumbnail comes once it is selected
 
@@ -66,6 +76,7 @@ class ThumbTask(QRunnable):
 
     def run(self) -> None:
         image = QImage()
+        reason = ""   # "" = drawn; the GUI words each absence differently
         try:
             if self._wanted is not None and not self._wanted(self._path):
                 self._emitter.skipped.emit(self._path)   # scrolled away while waiting: do no work
@@ -81,6 +92,7 @@ class ThumbTask(QRunnable):
                     if (not self._background) and renderer.is_big_network_model(self._path):
                         self._emitter.deferred.emit(self._path)
                         return
+                    reason = BROKEN   # a model we cannot draw
                 else:
                     image = QImage.fromData(drawn[0], "PNG").scaled(
                         self._size, self._size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -93,10 +105,17 @@ class ThumbTask(QRunnable):
                         size.scale(QSize(self._size, self._size), Qt.KeepAspectRatio)
                         reader.setScaledSize(size)
                     image = reader.read()
+                    if image.isNull():
+                        reason = BROKEN   # header read, but the decode failed
+                else:
+                    reason = TOO_BIG   # fine, just huge: not "damaged"
+            else:
+                reason = TOO_BIG_FILE
         except Exception:
             image = QImage()
+            reason = BROKEN
         try:
-            self._emitter.done.emit(self._path, image)
+            self._emitter.done.emit(self._path, image, reason)
         except RuntimeError:
             pass  # the window was closed while this task was running
 
@@ -120,3 +139,45 @@ def can_decode(path: str) -> bool:
         return not reader.read().isNull()
     except Exception:
         return False
+
+
+if __name__ == "__main__":
+    # Self-test: the extension rules and the absent-thumbnail reasons.
+    import shutil
+    import tempfile
+
+    from PySide6.QtGui import QColor
+
+    exts = image_extensions()
+    assert "png" in exts and "jpg" in exts and "svg" not in exts, sorted(exts)
+    assert is_image("photo.PNG") and not is_image("notes.txt")
+    assert has_thumbnail("photo.png") and not has_thumbnail("notes.txt")
+
+    tmp = tempfile.mkdtemp()
+    try:
+        good = os.path.join(tmp, "good.png")
+        img = QImage(32, 24, QImage.Format_RGB32)
+        img.fill(QColor(10, 200, 30))
+        assert img.save(good, "PNG")
+        broken = os.path.join(tmp, "broken.png")
+        with open(broken, "wb") as fh:
+            fh.write(b"not really a png")
+
+        results = []
+        emitter = ThumbEmitter()
+        emitter.done.connect(
+            lambda p, image, reason: results.append((p, image.isNull(), reason))
+        )
+        for path, want in ((good, (False, "")), (broken, (True, BROKEN))):
+            results.clear()
+            ThumbTask(path, emitter).run()
+            assert len(results) == 1 and results[0][0] == path, results
+            assert (results[0][1], results[0][2]) == want, (path, results)
+        # "Too big to bother" cannot be built cheaply here (the cap is checked
+        # from the image header), but the GUI relies on the three constants.
+        assert {TOO_BIG, TOO_BIG_FILE, BROKEN} == {"too-big", "too-big-file", "broken"}
+        assert can_decode(good) and not can_decode(broken)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("THUMBS SELFTEST OK")

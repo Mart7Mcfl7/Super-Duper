@@ -18,7 +18,7 @@ import tempfile
 import threading
 from datetime import datetime
 
-from scanner import PROJECT_MARKERS  # noqa: F401  (documented above)
+from scanner import PROJECT_MARKERS  # used by Protection._has_marker below
 
 
 # Files with these endings are databases or database side files (SQLite
@@ -210,15 +210,16 @@ def plan_trash(groups, selected_paths, protection=None):
     selected = set(selected_paths)
     problems = []
 
-    path_to_entry = {}
-    for i, group in enumerate(groups):
+    # Only membership matters here (which selected paths exist in some
+    # group); the (group index, file dict) values were never read.
+    grouped_paths = set()
+    for group in groups:
         for f in group.get("files") or []:
-            path = os.path.join(f["folder"], f["name"])
-            path_to_entry[path] = (i, f)
+            grouped_paths.add(os.path.join(f["folder"], f["name"]))
 
     protected_paths = set()
     for path in sorted(selected):
-        if path not in path_to_entry:
+        if path not in grouped_paths:
             problems.append(f"Not in any group: {path}")
         elif protection is not None:
             why = protection.reason(path)
@@ -269,8 +270,10 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
     values recorded in the group, mtime within 0.001 s), then call
     trash_fn(path) -> bool. True means moved; False or an exception means
     failed. The cancel flag is checked before every file; progress_cb is
-    called after every item. trash_fn may return True, or the string path
-    the file now has in the Trash (needed for undo).
+    called after every item, best-effort: an exception from the callback is
+    swallowed so the already-computed result (and the files in the Trash)
+    are never lost. trash_fn may return True, or the string path the file
+    now has in the Trash (needed for undo).
 
     Returns a dict with keys "moved" (list of paths), "skipped" (list of
     (path, reason)), "failed" (list of (path, reason)), "cancelled" (bool),
@@ -284,6 +287,16 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
     bytes_moved = 0
     cancelled = False
     total = len(plan)
+
+    def _report(done: int, path: str) -> None:
+        """Best-effort progress: a raising callback must not lose the result."""
+        if progress_cb is not None:
+            try:
+                progress_cb(done, total, path)
+            except Exception:
+                # The files still move and the caller still gets the dict;
+                # only the progress display is lost.
+                pass
 
     selected_by_group = {}
     for item in plan:
@@ -299,8 +312,7 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
         group = groups[group_index] if 0 <= group_index < len(groups) else None
         if group is None:
             skipped.append((path, "group no longer exists"))
-            if progress_cb is not None:
-                progress_cb(done, total, path)
+            _report(done, path)
             continue
 
         # Protected files are re-checked here as well (defence in depth).
@@ -308,8 +320,7 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
             why = protection.reason(path)
             if why:
                 skipped.append((path, f"protected ({why})"))
-                if progress_cb is not None:
-                    progress_cb(done, total, path)
+                _report(done, path)
                 continue
 
         # S5: at least one non-selected file of the group must still exist as
@@ -334,8 +345,7 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
                 break
         if not keeper_ok:
             skipped.append((path, "no non-selected file of the group remains"))
-            if progress_cb is not None:
-                progress_cb(done, total, path)
+            _report(done, path)
             continue
 
         # S4: the file must exist, be a regular file (not a symlink), and its
@@ -356,16 +366,14 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
             reason = "file not found"
         if reason is not None:
             skipped.append((path, reason))
-            if progress_cb is not None:
-                progress_cb(done, total, path)
+            _report(done, path)
             continue
 
         try:
             ok = trash_fn(path)
         except Exception as e:
             failed.append((path, str(e)))
-            if progress_cb is not None:
-                progress_cb(done, total, path)
+            _report(done, path)
             continue
         if ok:
             moved.append(path)
@@ -374,8 +382,7 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
                 destinations[path] = ok
         else:
             failed.append((path, "trash operation failed"))
-        if progress_cb is not None:
-            progress_cb(done, total, path)
+        _report(done, path)
 
     return {
         "moved": moved,
@@ -389,6 +396,19 @@ def execute_trash(groups, plan, trash_fn, cancel_flag=None, progress_cb=None,
 
 def _esc(text):
     return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+# The log timestamp format. Existing logs use it, so it must not change;
+# only the COMPARISON below is allowed to become smarter.
+LOG_TIME_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+
+
+def _parse_log_time(text):
+    """Parse a log timestamp, or None when it does not match the log format."""
+    try:
+        return datetime.strptime(text, LOG_TIME_FORMAT)
+    except ValueError:
+        return None
 
 
 def _unesc(text):
@@ -419,7 +439,7 @@ def append_log(log_path, moved_paths, destinations=None):
     parent = os.path.dirname(log_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+    timestamp = datetime.now().strftime(LOG_TIME_FORMAT)
     with open(log_path, "a", encoding="utf-8") as f:
         for path in moved_paths:
             f.write(
@@ -469,7 +489,22 @@ def undo_last(log_path, entries=None):
     result = {"restored": [], "skipped": [], "time": ""}
     if not entries:
         return result
-    last = max(e["time"] for e in entries)
+
+    # Batch selection compares PARSED times, not the raw strings. The log
+    # stores LOCAL time with no UTC offset: a DST fall-back can make a later
+    # run's wall clock compare smaller ("02:15" after the switch is smaller
+    # than "02:45" before it), and a format drift would break plain string
+    # order too. Unparseable values fall back to string order, so an odd old
+    # line still selects a batch instead of crashing. (The format is
+    # fixed-width today, so both orders agree except inside a repeated
+    # local hour, which the format cannot disambiguate.)
+    def _newest_key(when: str):
+        parsed = _parse_log_time(when)
+        if parsed is not None:
+            return (1, parsed, when)
+        return (0, datetime.min, when)
+
+    last = max((e["time"] for e in entries), key=_newest_key)
     batch = [e for e in entries if e["time"] == last]
     result["time"] = last
     done = []
@@ -504,7 +539,7 @@ def undo_last(log_path, entries=None):
     if done:
         try:
             with open(log_path, "a", encoding="utf-8") as f:
-                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+                stamp = datetime.now().strftime(LOG_TIME_FORMAT)
                 for e in done:
                     f.write(f"{stamp}\t{_esc(e['path'])}\t{_esc(e['trash'])}\trestored\n")
         except OSError:
@@ -942,5 +977,61 @@ if __name__ == "__main__":
             fh.write("2026-01-01 10:00:00\t/some/file\n")
         assert pending_undo(old) == [] and undo_last(old)["restored"] == []
         assert pending_undo(os.path.join(td, "missing.txt")) == []
+
+    # --- execute_trash: a raising progress callback must not lose the result ---
+    with tempfile.TemporaryDirectory() as td:
+        trash = os.path.join(td, "trash")
+        os.makedirs(trash)
+        gA = _make_group(td, "A", 2, 100, 1000.0, 1000.0)
+        groups = [gA]
+        sel = {os.path.join(td, "A", "A_file1.txt")}
+        plan, _ = plan_trash(groups, sel)
+
+        def broken_cb(done, total_, path):
+            raise RuntimeError("gui is gone")
+
+        result = execute_trash(
+            groups, plan, _fake_trash_factory(trash), progress_cb=broken_cb
+        )
+        # The callback raises on the very first item; the file still moves
+        # and the full result dict still comes back.
+        assert result["moved"] == [os.path.join(td, "A", "A_file1.txt")], result
+        assert result["bytes_moved"] == 100
+        assert result["failed"] == [] and result["skipped"] == []
+        assert os.path.isfile(os.path.join(trash, "A_file1.txt"))
+
+    # --- undo_last: the batch is chosen by PARSED time, not string order ---
+    with tempfile.TemporaryDirectory() as td:
+        trash = os.path.join(td, "Trash", "files")
+        os.makedirs(trash)
+        log_path = os.path.join(td, "batch-log.txt")
+
+        def trashed(name):
+            dest = os.path.join(trash, name)
+            open(dest, "w").close()
+            return dest
+
+        a_trash, b_trash = trashed("a.txt"), trashed("b.txt")
+        src_a = os.path.join(td, "src", "a.txt")
+        src_b = os.path.join(td, "src", "b.txt")
+        # Batch 1 was logged at 9:30, batch 2 at 10:15. As STRINGS "10:15"
+        # compares smaller than "9:30"; a DST fall-back or a non-zero-padded
+        # line produces exactly this ordering, and the parsed comparison
+        # must still treat the 10:15 run as the later one.
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(f"2026-10-25 9:30:00.000000\t{_esc(src_a)}\t{_esc(a_trash)}\t\n")
+            fh.write(f"2026-10-25 10:15:00.000000\t{_esc(src_b)}\t{_esc(b_trash)}\t\n")
+        assert len(pending_undo(log_path)) == 2
+        r = undo_last(log_path)
+        assert r["time"] == "2026-10-25 10:15:00.000000", r
+        assert r["restored"] == [src_b], r
+        assert os.path.isfile(src_b) and not os.path.exists(src_a)
+
+        # An unparseable timestamp never crashes the selection: among
+        # unparseable values the string order decides.
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(f"not-a-time\t{_esc(src_a)}\t{_esc(a_trash)}\t\n")
+        r = undo_last(log_path)
+        assert r["time"] == "not-a-time" and r["restored"] == [src_a], r
 
     print("CLEANUP SELFTEST OK")

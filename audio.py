@@ -293,13 +293,19 @@ def _safe(fn, arg):
 def keeper_key(info: dict, mtime: float, path: str) -> tuple:
     """Sort key: the smallest is the suggested keeper.
 
-    Lossless first, then higher bitrate, then properly tagged, then longer, then
-    the older file, then path (so the choice is deterministic).
+    Lossless first; WITHIN a class the better encode wins - for lossy files
+    that is the higher bitrate. Bitrate is deliberately NOT compared between
+    two lossless files: there it only measures how hard the compressor worked
+    (a 1200 kbps FLAC is the same music, less compressed), so two FLACs fall
+    through to the criteria below instead of letting the compression level
+    decide. Then: properly tagged, then longer, then the older file, then path
+    (so the choice is deterministic).
     """
+    lossless = bool(info.get("lossless"))
     tagged = bool(info.get("artist") and info.get("title"))
     return (
-        not info.get("lossless"),
-        -int(info.get("bitrate") or 0),
+        not lossless,
+        -int(info.get("bitrate") or 0) if not lossless else 0,
         not tagged,
         -round(float(info.get("duration") or 0)),
         mtime,
@@ -425,6 +431,15 @@ if __name__ == "__main__":
         assert files[suggest_keeper(files)]["path"] == f1
         sub = [files[0], files[2]]   # 128k mp3 vs 192k mp3
         assert sub[suggest_keeper(sub)]["path"] == a
+        # between two lossless files the compression level must NOT decide: a
+        # "higher bitrate" FLAC is just less compressed, so the tagged copy wins
+        pair = [
+            {"info": {"lossless": True, "bitrate": 1200, "artist": "", "title": "",
+                      "duration": 10.0}, "mtime": 1.0, "path": "/x/heavy.flac"},
+            {"info": {"lossless": True, "bitrate": 700, "artist": "A", "title": "T",
+                      "duration": 10.0}, "mtime": 2.0, "path": "/x/light.flac"},
+        ]
+        assert pair[suggest_keeper(pair)]["path"] == "/x/light.flac"
         assert is_audio("X.MP3") and not is_audio("x.jpg") and not is_audio("x.old")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

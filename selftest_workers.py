@@ -16,8 +16,15 @@ import multiprocessing
 import os
 import shutil
 import struct
+import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+
+
+def _crash_worker(_arg) -> None:
+    """Dies mid-task on purpose: the pool must surface BrokenProcessPool, not hang."""
+    os._exit(1)
 
 
 def _make_files(folder: str) -> dict:
@@ -79,14 +86,16 @@ def _make_files(folder: str) -> dict:
 
 
 def run() -> int:
-    """Run the check; prints one line per job. 0 = all good."""
+    """Run the check; prints one line per job. 0 = all good (or skipped)."""
     try:
         import av  # noqa: F401
         import mutagen  # noqa: F401
         import numpy  # noqa: F401
     except ImportError as exc:
+        # A machine without the optional extras is a legitimate skip, not a
+        # failure: the app itself runs without them (the workers just skip).
         print(f"WORKER SELFTEST SKIPPED: optional extras not installed ({exc})")
-        return 1
+        return 0
 
     import images
     import models
@@ -122,7 +131,22 @@ def run() -> int:
                     good, detail = False, f": {type(exc).__name__}: {exc}"
                 ok &= good
                 print(f"{'ok  ' if good else 'FAIL'} {name}{detail}")
+        # A worker that dies mid-task (a C-level crash, an OOM kill in the field)
+        # must surface as BrokenProcessPool - not a hang, and not a silently
+        # empty result that looks like success.
+        broken = False
+        with ProcessPoolExecutor(1, mp_context=ctx) as pool:
+            try:
+                pool.submit(_crash_worker, None).result(timeout=120)
+            except BrokenProcessPool:
+                broken = True
+        ok &= broken
+        print(f"{'ok  ' if broken else 'FAIL'} broken-pool detection (BrokenProcessPool)")
         print("WORKER SELFTEST OK" if ok else "WORKER SELFTEST FAILED")
         return 0 if ok else 1
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

@@ -107,17 +107,31 @@ def simplify(tris, budget: int):
     Vertices in the same grid cell merge (to their average), triangles that collapse
     are dropped and duplicates removed. The outline and surface stay recognisable,
     which is all a thumbnail needs. Meshes already within the budget are returned as is.
+
+    Bound: the grid shrinks up to 8 times (x0.8, floor of 4 cells) until the result
+    fits; a pathological mesh that STILL does not converge is stride-sampled down, so
+    the result is always within `budget` triangles - callers may trust it.
+
+    Corrupt corners: a damaged STL can carry NaN/inf vertices. Triangles with a bad
+    corner are dropped first - they would otherwise poison the grid snap (a NaN cast
+    to int64 is garbage) and the bounding box (np.ptp of NaN is NaN).
     """
     import numpy as np
 
-    n = len(tris)
+    arr = np.asarray(tris)
+    finite = np.isfinite(arr.reshape(-1, 3)).all(axis=1).reshape(len(arr), 3)  # per corner
+    if not finite.all():
+        arr = arr[finite.all(axis=1)]   # drop triangles with a NaN/inf corner
+        if not len(arr):
+            return arr                  # every triangle was corrupt: nothing to draw
+    n = len(arr)
     if n <= budget:
-        return tris
-    flat = tris.reshape(-1, 3).astype(np.float64)
+        return arr
+    flat = arr.reshape(-1, 3).astype(np.float64)
     lo = flat.min(axis=0)
     extent = max(float((flat.max(axis=0) - lo).max()), 1e-9)
     grid = max(8, int((budget / 6.0) ** 0.5))
-    best = tris
+    best = arr
     for _ in range(8):
         cell = np.minimum(((flat - lo) / extent * grid).astype(np.int64), grid - 1)
         key = (cell[:, 0] * grid + cell[:, 1]) * grid + cell[:, 2]
@@ -131,6 +145,8 @@ def simplify(tris, budget: int):
         if 0 < len(idx) <= budget:
             return best
         grid = max(4, int(grid * 0.8))
+    if len(best) > budget:  # did not converge: keep every nth triangle so the bound holds
+        best = best[:: -(-len(best) // budget)]
     return best
 
 
@@ -406,8 +422,22 @@ if __name__ == "__main__":
         # a big mesh is thinned to about the budget and still draws
         big = sphere(300, 400)                                   # 240,000 triangles
         thin = simplify(big, PREVIEW_BUDGET)
-        assert 0 < len(thin) <= PREVIEW_BUDGET * 1.5, len(thin)
+        assert 0 < len(thin) <= PREVIEW_BUDGET, len(thin)        # the bound is now guaranteed
         assert np.allclose(np.ptp(thin.reshape(-1, 3), axis=0), 20.0, atol=1.0), "outline kept"
+        # the bound holds even when the grid shrinking does not converge: the leftover
+        # is stride-sampled, so simplify NEVER returns more than the budget
+        tight = simplify(sphere(120, 160), 500)                  # 38,400 triangles -> 500
+        assert 0 < len(tight) <= 500, len(tight)
+        # a corrupt STL with a NaN corner: the triangle is dropped, not propagated
+        nan_tris = sphere(4, 6, radius=5.0).copy()               # 48 triangles
+        nan_tris[0, 1, 0] = np.nan
+        thin_nan = simplify(nan_tris, 50)                        # budget ABOVE the count:
+        assert len(thin_nan) == 47 and np.isfinite(thin_nan).all(), "the NaN triangle is dropped"
+        img_nan = render(nan_tris, 96, 50)
+        assert img_nan.width() == 96
+        write_binary(os.path.join(td, "nan.stl"), nan_tris)
+        img_file, _text = render_file(os.path.join(td, "nan.stl"), 96, 50)
+        assert img_file is not None and img_file.width() == 96, "a NaN triangle still draws"
         write_binary(os.path.join(td, "big.stl"), big)
         t0 = time.perf_counter()
         img2, text2 = render_file(os.path.join(td, "big.stl"), 640, PREVIEW_BUDGET)

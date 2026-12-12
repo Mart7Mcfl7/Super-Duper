@@ -23,15 +23,16 @@ from __future__ import annotations
 
 import itertools
 import math
-import multiprocessing
 import os
-import sqlite3
+import struct
 import threading
 import zlib
-from concurrent.futures import ProcessPoolExecutor
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
+import poolrun
+from cache import SqliteCache
 from grouping import cluster
+from util import default_workers
 
 VERSION = 2
 GRID = 96                    # cells per side of the shell grid (about 1 % of the longest side)
@@ -59,10 +60,6 @@ TIER_TITLES = {
 
 def is_model_file(name: str) -> bool:
     return os.path.splitext(name)[1][1:].lower() in MODEL_EXTENSIONS
-
-
-def default_workers() -> int:
-    return min(max((os.cpu_count() or 2) // 2, 2), 4)   # big meshes are memory hungry
 
 
 # --- fingerprint -------------------------------------------------------------
@@ -147,58 +144,85 @@ def compute_one(path: str) -> tuple:
 
 # --- cache -------------------------------------------------------------------
 
+# One cached fingerprint, packed into a single blob:
+#   tris/area/volume/longest  as struct ">idd" + ">d"        (28 bytes)
+#   lo, hi, ext               float64 x 3 each               (3 x 24 bytes)
+#   hist                      float32 x HIST_BINS            (48 x 4 bytes)
+#   shell, grown              zlib bytes, each 4-byte length prefixed
+_HEAD = 28 + 3 * 24 + HIST_BINS * 4     # the fixed part: 292 bytes
+
+
+def _pack(fp: dict) -> bytes:
+    head = (struct.pack(">idd", fp["tris"], fp["area"], fp["volume"])
+            + struct.pack(">d", fp["longest"])
+            + fp["lo"].tobytes() + fp["hi"].tobytes() + fp["ext"].tobytes()
+            + fp["hist"].tobytes())
+    return (head + struct.pack(">I", len(fp["shell"])) + fp["shell"]
+            + struct.pack(">I", len(fp["grown"])) + fp["grown"])
+
+
+def _valid(blob: bytes) -> bool:
+    """True when get() can unpack the blob: the empty failure sentinel, or the
+    fixed header plus both length-prefixed shell sections ending exactly at the
+    blob's end (a truncated write is a miss, not a crash in _unpack)."""
+    if not blob:
+        return True
+    if len(blob) < _HEAD + 8:
+        return False
+    pos = _HEAD
+    for _ in range(2):
+        (n,) = struct.unpack_from(">I", blob, pos)
+        pos += 4 + n
+    return pos == len(blob)
+
+
 class ModelCache:
-    """SQLite cache of fingerprints, validated by size, mtime and algorithm version."""
+    """SQLite cache of fingerprints, validated by size, mtime and algorithm version.
+
+    Thin adapter over cache.SqliteCache (shared with the audio, picture and
+    video caches): see _pack/_valid above for the payload. An unreadable file
+    is remembered as the empty sentinel, so it is not retried until it changes.
+    """
 
     def __init__(self, path: str) -> None:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self._lock = threading.Lock()
-        with self._lock:
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS mdl (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, "
-                "ver INTEGER, ok INTEGER, tris INTEGER, area REAL, vol REAL, longest REAL, "
-                "lo BLOB, hi BLOB, ext BLOB, hist BLOB, shell BLOB, grown BLOB)"
-            )
-            self._db.commit()
+        self._cache = SqliteCache(path, valid=_valid)
 
     def get(self, path: str, size: int, mtime: float):
         """fingerprint dict | False (known unreadable) | None (unknown or stale)."""
         import numpy as np
 
-        with self._lock:
-            row = self._db.execute(
-                "SELECT size, mtime, ver, ok, tris, area, vol, longest, lo, hi, ext, hist, shell, grown "
-                "FROM mdl WHERE path = ?", (path,)).fetchone()
-        if row is None or row[0] != size or abs(row[1] - mtime) > 0.001 or row[2] != VERSION:
+        blob = self._cache.get(path, size, mtime, VERSION)
+        if blob is None:
             return None
-        if not row[3]:
-            return False
+        if not blob:
+            return False                             # the failure sentinel
+        tris, area, volume = struct.unpack_from(">idd", blob, 0)
+        (longest,) = struct.unpack_from(">d", blob, 20)
         f64 = lambda b: np.frombuffer(b, dtype=np.float64)
-        return {"tris": row[4], "area": row[5], "volume": row[6], "longest": row[7],
-                "lo": f64(row[8]), "hi": f64(row[9]), "ext": f64(row[10]),
-                "hist": np.frombuffer(row[11], dtype=np.float32),
-                "shell": bytes(row[12]), "grown": bytes(row[13])}
+        sections = []
+        pos = _HEAD
+        for _ in range(2):                           # shell, then grown
+            (n,) = struct.unpack_from(">I", blob, pos)
+            sections.append(blob[pos + 4:pos + 4 + n])
+            pos += 4 + n
+        return {"tris": tris, "area": area, "volume": volume, "longest": longest,
+                "lo": f64(blob[28:52]), "hi": f64(blob[52:76]), "ext": f64(blob[76:100]),
+                "hist": np.frombuffer(blob[100:_HEAD], dtype=np.float32),
+                "shell": sections[0], "grown": sections[1]}
 
     def put_many(self, rows) -> None:
         """rows: (path, size, mtime, fingerprint dict or None)."""
-        data = []
-        for path, size, mtime, fp in rows:
-            if fp is None:
-                data.append((path, size, mtime, VERSION, 0, 0, 0.0, 0.0, 0.0, b"", b"", b"", b"", b"", b""))
-            else:
-                data.append((path, size, mtime, VERSION, 1, fp["tris"], fp["area"], fp["volume"],
-                             fp["longest"], fp["lo"].tobytes(), fp["hi"].tobytes(), fp["ext"].tobytes(),
-                             fp["hist"].tobytes(), fp["shell"], fp["grown"]))
-        with self._lock:
-            self._db.executemany("INSERT OR REPLACE INTO mdl VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
-            self._db.commit()
+        self._cache.put_many(
+            (p, s, m, VERSION, b"" if fp is None else _pack(fp))
+            for p, s, m, fp in rows
+        )
 
     def close(self) -> None:
-        with self._lock:
-            self._db.close()
+        self._cache.close()
+
+    def prune(self, live: Iterable[str]) -> int:
+        """Delete rows whose path is no longer in `live` (see cache.SqliteCache.prune)."""
+        return self._cache.prune(live)
 
 
 # --- comparing two fingerprints ----------------------------------------------
@@ -262,12 +286,21 @@ def find_model_matches(
     workers: Optional[int] = None,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
     cancel_flag: Optional[threading.Event] = None,
-) -> Optional[dict]:
+) -> dict:
     """Fingerprint every STL and keep every pair that is at least FLOOR alike.
 
     Returns {"files": [...], "edges": [(i, j, straight, mirrored, size_ratio, same_geometry)]}
     where i, j index "files" (dicts with path, name, folder, size, mtime, tris, dims, volume).
-    Returns None if cancelled, and an empty result for fewer than two models.
+    A cancelled run and fewer than two models both give the empty result
+    {"files": [], "edges": []} - the same shape as a finished run with nothing
+    to show, so callers never have to special-case None.
+
+    Cost, so nobody is surprised: fingerprinting runs in a worker pool, but the
+    comparison phase is the expensive one - every surviving candidate pair pays
+    shape_scores, up to 48 turns (6 axis permutations x 8 flips) over two 96^3
+    boolean grids, measured at ~25-50 ms per pair. The proportion and
+    histogram gates below must do the cutting: they reduce that 96^3 work to a
+    small fraction of all n^2/2 pairs, which is what keeps a big library sane.
     """
     import numpy as np
 
@@ -279,10 +312,9 @@ def find_model_matches(
         return cancel_flag is not None and cancel_flag.is_set()
 
     files = [e for e in entries if is_model_file(e.name)]
-    empty = {"files": [], "edges": []}
     if len(files) < 2:
-        return empty
-    workers = default_workers() if workers is None else workers
+        return {"files": [], "edges": []}
+    workers = default_workers(cap=4) if workers is None else workers  # big meshes are memory hungry
     by_path = {e.path: e for e in files}
     prints: dict[str, object] = {}
     cache = ModelCache(cache_path) if cache_path else None
@@ -294,41 +326,26 @@ def find_model_matches(
                 todo.append(e)
             else:
                 prints[e.path] = row
-        total = len(todo)
-        report("Reading 3D models", 0, total)
-        batch, done = [], 0
+        if cache:
+            cache.prune(e.path for e in files)     # rows of deleted files go; one table pass
+
+        def store(results):
+            if cache:
+                cache.put_many(
+                    (p, by_path[p].size, by_path[p].mtime, fp) for p, fp, _err in results
+                )
 
         def accept(result):
-            nonlocal done
             path, fp, _err = result
             prints[path] = fp if fp is not None else False
-            e = by_path[path]
-            batch.append((path, e.size, e.mtime, fp))
-            done += 1
-            if done % 2 == 0 or done == total:
-                report("Reading 3D models", done, total)
-            if len(batch) >= 25:
-                if cache:
-                    cache.put_many(batch[:])
-                batch.clear()
 
-        if workers and total > 4:
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(workers, mp_context=ctx) as pool:
-                for result in pool.map(compute_one, [e.path for e in todo], chunksize=1):
-                    accept(result)
-                    if cancelled():
-                        pool.shutdown(wait=True, cancel_futures=True)
-                        break
-        else:
-            for e in todo:
-                accept(compute_one(e.path))
-                if cancelled():
-                    break
-        if cache and batch:
-            cache.put_many(batch)
-        if cancelled():
-            return None
+        if poolrun.run(
+            [e.path for e in todo], compute_one, accept, store,
+            workers=workers, chunksize=1, pool_min=4,
+            batch_size=25, report_every=2,
+            phase="Reading 3D models", report=report, cancel_flag=cancel_flag,
+        ):
+            return {"files": [], "edges": []}
     finally:
         if cache:
             cache.close()
@@ -349,22 +366,24 @@ def find_model_matches(
     edges = []
     for i in range(n - 1):
         if cancelled():
-            return None
+            return {"files": [], "edges": []}
         ok = (np.abs(ext[i + 1:] - ext[i]).max(axis=1) <= EXT_GATE) & \
              (0.5 * np.abs(hist[i + 1:] - hist[i]).sum(axis=1) <= HIST_GATE)
-        cand = list(np.nonzero(ok)[0] + i + 1)
-        # a re-save is always kept, even if the proportion gates would say no
+        cand: set[int] = {int(j) for j in np.nonzero(ok)[0] + i + 1}
+        # a re-save is always kept, even if the proportion gates would say no.
+        # Set membership (not a list scan of `cand`) keeps this rescue loop at
+        # O(n) per i; the triangle-count test skips same_geometry for the rest.
         for j in range(i + 1, n):
             if j not in cand and fps[j]["tris"] == fps[i]["tris"] and same_geometry(fps[i], fps[j]):
-                cand.append(j)
+                cand.add(j)
+        same: dict[int, bool] = {j: same_geometry(fps[i], fps[j]) for j in cand}
         if cand:
             grids = (_unpack(fps[i]["shell"]), _unpack(fps[i]["grown"]))
-            for j in cand:
-                same = same_geometry(fps[i], fps[j])
+            for j in sorted(cand):
                 sp, sm = shape_scores(fps[i], fps[j], grids)
-                if same or max(sp, sm) >= FLOOR:
+                if same[j] or max(sp, sm) >= FLOOR:
                     ratio = fps[i]["longest"] / fps[j]["longest"] if fps[j]["longest"] else 1.0
-                    edges.append((i, int(j), float(sp), float(sm), float(ratio), bool(same)))
+                    edges.append((i, j, float(sp), float(sm), float(ratio), bool(same[j])))
         if i % 25 == 0 or i == n - 2:
             report("Comparing 3D models", i + 1, n - 1)
     return {"files": out_files, "edges": edges}
@@ -421,11 +440,36 @@ def build_groups(result: dict, min_alike: float = SENSITIVITY[DEFAULT_SENSITIVIT
         return {"title": fdicts[0]["name"], "tier": tier, "files": fdicts,
                 "score": min(f["alike"] for f in fdicts)}
 
+    def singleton(m: int):
+        """The file dict for a 1-file group, with its REAL relationships.
+
+        grouping.cluster emits a 1-file group when a matched file cannot join
+        any clique (it is linked to a group's centre but not to every member).
+        Dropping it would hide a matched file from the review window; showing
+        it as 100 % alike (the empty-group fallback) would lie, so the alike
+        score and the tier come from the edges the file actually has.
+        """
+        pairs = [(pair_tier[(m, o)], pair_alike[(m, o)])
+                 for o in range(len(files)) if (m, o) in pair_tier]
+        f = dict(files[m])
+        f["alike"] = sum(a for _t, a in pairs) / len(pairs) if pairs else 1.0
+        return f, pairs
+
     for members in cluster(len(files), copy_edges):
+        if len(members) == 1:
+            f, pairs = singleton(members[0])
+            tiers = {t for t, _a in pairs}
+            tier = "scaled" if "scaled" in tiers else "same" if "same" in tiers else "identical"
+            groups.append({"title": f["name"], "tier": tier, "files": [f], "score": f["alike"]})
+            continue
         tiers = {pair_tier[(a, b)] for a in members for b in members if a != b and (a, b) in pair_tier}
         tier = "scaled" if "scaled" in tiers else "same" if "same" in tiers else "identical"
         groups.append(make(members, tier))
     for members in cluster(len(files), mirror_edges):
+        if len(members) == 1:
+            f, _pairs = singleton(members[0])
+            groups.append({"title": f["name"], "tier": "mirror", "files": [f], "score": f["alike"]})
+            continue
         groups.append(make(members, "mirror"))
     order = {t: k for k, t in enumerate(TIER_ORDER)}
     groups.sort(key=lambda g: (order[g["tier"]],
@@ -523,6 +567,22 @@ if __name__ == "__main__":
             e for e in result["edges"] if e[5]]})
         assert [sorted(f["name"] for f in g["files"]) for g in pair_only] == [["a.stl", "a_resaved.stl"]]
         assert pair_only[0]["tier"] == "identical", "a pure re-save is 'identical geometry'"
+        # A stranded file - matched, but no clique partner survives - shows up as
+        # a 1-file group with its REAL edge score (grouping.cluster emits it so
+        # the file is never hidden), not dropped and not faked as 100 % alike.
+        stranded = {"files": [{"path": f"/s/{n}", "name": n, "folder": "/s", "size": 10,
+                               "mtime": 0.0, "tris": 10, "dims": (1.0, 1.0, 1.0), "volume": 1.0}
+                              for n in ("a.stl", "b.stl", "c.stl", "d.stl")],
+                    "edges": [(0, 1, 0.99, 0.0, 1.0, False), (0, 2, 0.99, 0.0, 1.0, False),
+                              (1, 2, 0.99, 0.0, 1.0, False), (2, 3, 0.75, 0.0, 1.0, False)]}
+        built = build_groups(stranded, min_alike=0.70)
+        by_size = {len(g["files"]): g for g in built if g["tier"] != "mirror"}
+        assert set(by_size) == {3, 1}, [(len(g["files"]), g["tier"]) for g in built]
+        solo = by_size[1]
+        assert solo["files"][0]["name"] == "d.stl", solo
+        assert abs(solo["files"][0]["alike"] - 0.75) < 1e-9, solo
+        assert abs(solo["score"] - 0.75) < 1e-9, solo
+        assert by_size[3]["tier"] == "same" and by_size[3]["score"] >= 0.99, by_size[3]
         assert "z_other.stl" not in every and "a_mirror.stl" not in every, every
         # scaled copy: only with "allow different sizes"
         assert "a_big.stl" not in every
@@ -545,7 +605,9 @@ if __name__ == "__main__":
         assert ("Reading 3D models", 0) in calls, calls
         ev = threading.Event()
         ev.set()
-        assert find_model_matches(entries, workers=0, cancel_flag=ev) is None
+        # cancelled runs give the empty result (the same shape as a finished run
+        # with nothing to show), never None
+        assert find_model_matches(entries, workers=0, cancel_flag=ev) == {"files": [], "edges": []}
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("models self-test OK")

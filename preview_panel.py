@@ -27,6 +27,7 @@ import meshpreview
 import renderer
 import thumbs
 import timing
+import util
 
 PREVIEW_SIZE = 640          # longest side of a decoded picture preview, in pixels
 MIN_PANEL_WIDTH = 220
@@ -36,18 +37,7 @@ FIELD_NAMES = ("Type", "Extension", "Size", "Dimensions", "Model", "Duration", "
 MEDIA_FIELDS = ("Duration", "Video", "Audio")
 # Types the system labels neither audio/* nor video/* that Qt can still play.
 PLAYABLE_EXTRA = {"application/ogg", "application/vnd.rn-realmedia", "application/mxf"}
-
-
-def format_bytes(n: int) -> str:
-    """"1.5 MB (1,572,864 bytes)" - the readable size plus the exact count."""
-    if n < 1024:
-        return f"{n} bytes"
-    value, unit = float(n), "B"
-    for unit in ("KB", "MB", "GB", "TB"):
-        value /= 1024.0
-        if value < 1024:
-            break
-    return f"{value:.1f} {unit} ({n:,} bytes)"
+CACHE_LIMIT = 12            # decoded previews are big; only this many stay in memory
 
 
 def _stamp(ts: float) -> str:
@@ -329,7 +319,7 @@ class PreviewPanel(QFrame):
         self._pool.setMaxThreadCount(1)  # one big decode at a time
         self._emitter = _Emitter(self)
         self._emitter.done.connect(self._on_image_ready)
-        self._cache: dict[str, QPixmap | bool] = {}  # path -> pixmap | False (broken)
+        self._cache: dict[str, QPixmap | bool] = {}  # path -> pixmap | False (broken); insertion order = LRU order
         self._model_info: dict[str, str] = {}        # path -> "N triangles, X x Y x Z"
 
         layout = QVBoxLayout(self)
@@ -413,6 +403,19 @@ class PreviewPanel(QFrame):
         if path:
             timing.log("preview_main_thread", file=os.path.basename(path), ms=watch.ms())
 
+    def _cache_lookup(self, path: str):
+        """The cached pixmap (False = known broken) or None, promoting the entry on a hit.
+
+        The dict keeps insertion order and eviction below drops the FIRST key, so
+        re-inserting on a hit turns the cache from FIFO into LRU: a preview you keep
+        going back to survives, one you have not touched in a while is the one lost.
+        """
+        value = self._cache.get(path)
+        if value is not None:
+            del self._cache[path]
+            self._cache[path] = value
+        return value
+
     def _show_file(self, path: str) -> None:
         if not path:
             self.clear()
@@ -447,7 +450,7 @@ class PreviewPanel(QFrame):
             self._picture.show_text("This file can no longer be read\n(moved, deleted or no access)")
             self._apply_conditional_rows()
             return
-        self._fields["Size"].setText(format_bytes(st.st_size))
+        self._fields["Size"].setText(util.format_size_exact(st.st_size))
         self._fields["Modified"].setText(_stamp(st.st_mtime))
         created = info.birthTime()
         self._fields["Created"].setText(
@@ -460,7 +463,7 @@ class PreviewPanel(QFrame):
             self._fields["Dimensions"].setText(
                 f"{size.width()} x {size.height()} pixels" if size.isValid() else "unknown"
             )
-            cached = self._cache.get(path)
+            cached = self._cache_lookup(path)
             if cached is False:
                 self._show_broken()
             elif cached is not None:
@@ -471,7 +474,7 @@ class PreviewPanel(QFrame):
                 self._pool.start(_PreviewTask(path, self._emitter))
         elif meshpreview.is_model(path):
             self._fields["Dimensions"].setText("")
-            cached = self._cache.get(path)
+            cached = self._cache_lookup(path)
             if cached is False:
                 self._picture.show_pixmap(self._type_icon(info))   # cannot be drawn: keep the icon
             elif cached is not None:
@@ -575,8 +578,8 @@ class PreviewPanel(QFrame):
             if info:
                 self._model_info[path] = info
                 self.model_cached.emit(path)
-        while len(self._cache) > 12:  # previews are big; keep only a few
-            self._cache.pop(next(iter(self._cache)))
+        while len(self._cache) > CACHE_LIMIT:  # previews are big; keep only a few
+            self._cache.pop(next(iter(self._cache)))  # the FIRST key: least recently used
         if path != self._path:
             return  # the selection moved on
         timing.log("preview_shown", file=os.path.basename(path), ok=not image.isNull(),

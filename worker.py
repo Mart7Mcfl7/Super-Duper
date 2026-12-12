@@ -1,7 +1,10 @@
-"""Background worker for the duplicate file finder.
+"""Background workers for the duplicate file finder.
 
-Pure helpers (build_groups) plus a QObject that lives in a worker thread.
-No GUI code beyond the QObject/Signal declarations.
+Pure helpers (build_groups, verify_groups) plus BaseWorker - the plumbing
+every background job shares (cancel flag, ~10 Hz progress throttle,
+finished/failed signals WITH the traceback) - and the jobs themselves, each
+a QObject that lives in a worker thread. No GUI code beyond the
+QObject/Signal declarations.
 """
 
 from __future__ import annotations
@@ -9,16 +12,18 @@ from __future__ import annotations
 import os
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
 from scanner import APP_DATA_DIRS, FileEntry, scan
 from matching import group_by_exact_name, group_by_similar_name, filter_by_size
-import hashing
 import cleanup
-import tracing
 import damaged
+import export
+import hashing
+import tracing
 
 # Minimum seconds between hash-progress signals sent to the GUI.
 PROGRESS_INTERVAL = 0.1
@@ -49,9 +54,9 @@ def exclude_dirs_for(roots, skip_hidden: bool) -> set:
 def build_groups(entries, mode, case_sensitive, include_empty) -> list[dict]:
     """Build the display-ready group list for the given entries.
 
-    mode is "exact", "similar" or "content". Returns a list of dicts in the
-    same shape as make_fake_groups(): {"title": str, "size": int, "files": [...]}.
-    Sorted by size descending.
+    mode is "exact", "similar" or "content". Returns a list of dicts of the
+    shape {"title": str, "size": int, "files": [{"name", "size", "folder",
+    "mtime"}]}. Sorted by size descending.
     """
     if mode == "exact":
         grouped = filter_by_size(
@@ -129,182 +134,204 @@ def verify_groups(groups, workers=4, progress_cb=None, cancel_flag=None):
     return new_groups, stats
 
 
-class HashWorker(QObject):
-    """Verifies display groups in a worker thread and emits progress/finished/failed."""
+class BaseWorker(QObject):
+    """Plumbing every background job shares; subclasses implement _work().
 
-    progress = Signal(int, int, str)     # done, total, path
-    finished = Signal(list, dict, bool)  # groups, stats, cancelled
-    failed = Signal(str)                 # error message
+    The nine jobs used to repeat the same boilerplate: a threading.Event
+    cancel flag, cancel(), an identical ~10 Hz progress throttle, and
+    "except Exception as e: self.failed.emit(str(e))" - the last one losing
+    the traceback ENTIRELY, which is fatal in an AppImage with no terminal.
+    All of it lives here now:
+
+      * cancel() sets cancel_flag, the flag handed to the underlying call;
+      * run() wraps _work() so an exception becomes failed(message, traceback);
+      * emit_throttled() is the shared ~10 Hz progress gate (CountedWorker /
+        PhasedWorker build the concrete report_progress methods on it);
+      * finished carries Signal(object): the nine jobs have different payload
+        shapes, so each emits its payload wrapped in a tuple and the GUI
+        unpacks it.
+    """
+
+    finished = Signal(object)   # the job's payload, wrapped in a tuple
+    failed = Signal(str, str)   # message, traceback (format_exc())
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cancel = threading.Event()
+        self._last_emit = 0.0
+        self._phase = ""
+
+    @property
+    def cancel_flag(self) -> threading.Event:
+        """The flag passed to the underlying call; set() by cancel()."""
+        return self._cancel
+
+    def cancel(self) -> None:
+        """Signal the job to stop; run() still emits finished."""
+        self._cancel.set()
+
+    def run(self) -> None:
+        """Run _work(), turning an exception into failed(message, traceback).
+
+        The traceback matters as much as the message: without a terminal the
+        GUI shows it in the error dialog's Details and appends it to
+        errors.log.
+        """
+        try:
+            self._work()
+        except Exception as e:
+            self.failed.emit(str(e), traceback.format_exc())
+
+    def _work(self) -> None:
+        """The job body. Subclasses override; finished is emitted here."""
+        raise NotImplementedError
+
+    def emit_throttled(self, force: bool, emit) -> None:
+        """Call emit() now unless the last emit was < PROGRESS_INTERVAL ago.
+
+        force=True always emits (the final update, or a new phase): the
+        progress bar must never end on a stale value.
+        """
+        now = time.monotonic()
+        if force or now - self._last_emit >= PROGRESS_INTERVAL:
+            self._last_emit = now
+            emit()
+
+
+class CountedWorker(BaseWorker):
+    """A job that reports progress as (done, total, path)."""
+
+    progress = Signal(int, int, str)  # done, total, path
+
+    def report_progress(self, done: int, total: int, path: str) -> None:
+        """Throttled progress; the final update (done >= total) always goes out."""
+        self.emit_throttled(
+            done >= total, lambda: self.progress.emit(done, total, path)
+        )
+
+
+class PhasedWorker(BaseWorker):
+    """A job that reports progress as (phase, done, total) (the matchers)."""
+
+    progress = Signal(str, int, int)  # phase, done, total
+
+    def report_progress(self, phase: str, done: int, total: int) -> None:
+        """Throttled progress; a new phase or the final update always goes out."""
+        force = phase != self._phase or done >= total
+        if force:
+            self._phase = phase
+        self.emit_throttled(force, lambda: self.progress.emit(phase, done, total))
+
+
+class HashWorker(CountedWorker):
+    """Verifies display groups in a worker thread and emits progress/finished/failed."""
 
     def __init__(self, groups):
         super().__init__()
         self._groups = groups
-        self._cancel_flag = threading.Event()
 
-    def run(self):
-        """Verify the groups and emit finished (or failed on error)."""
-        try:
-            last_emit = [0.0]
-
-            def on_progress(done: int, total: int, path: str) -> None:
-                # Throttle: ~10 updates/s, always emit the final one.
-                now = time.monotonic()
-                if done >= total or now - last_emit[0] >= PROGRESS_INTERVAL:
-                    last_emit[0] = now
-                    self.progress.emit(done, total, path)
-
-            groups, stats = verify_groups(
-                self._groups,
-                progress_cb=on_progress,
-                cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(groups, stats, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        """Signal the verification to stop. run() still emits finished."""
-        self._cancel_flag.set()
+    def _work(self) -> None:
+        """Verify the groups and emit finished ((groups, stats, cancelled),)."""
+        groups, stats = verify_groups(
+            self._groups,
+            progress_cb=self.report_progress,
+            cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((groups, stats, self.cancel_flag.is_set()))
 
 
-class TrashWorker(QObject):
-    """Moves planned files to the Trash in a worker thread."""
+class TrashWorker(CountedWorker):
+    """Moves planned files to the Trash in a worker thread.
 
-    progress = Signal(int, int, str)  # done, total, path
-    finished = Signal(dict)           # result dict
-    failed = Signal(str)              # error message
+    log_path: the undo log. append_log runs INSIDE the worker, immediately
+    after execute_trash, so a crash in that window cannot leave trashed
+    files without an undo record any more. If append_log raises, the job
+    STILL finishes: the files are in the Trash, so the GUI must learn which
+    ones moved. The result carries "log_error" (message) and "log_traceback".
+    """
 
-    def __init__(self, groups, plan, trash_fn, protection=None):
+    def __init__(self, groups, plan, trash_fn, protection=None, log_path=None):
         super().__init__()
         self._groups = groups
         self._plan = plan
         self._trash_fn = trash_fn
         self._protection = protection
-        self._cancel_flag = threading.Event()
+        self._log_path = log_path
 
-    def run(self):
-        """Execute the plan and emit finished (or failed on error)."""
-        try:
-            last_emit = [0.0]
-            total = len(self._plan)
-
-            def on_progress(done: int, total_: int, path: str) -> None:
-                # Throttle: ~10 updates/s, always emit the final one.
-                now = time.monotonic()
-                if done >= total_ or now - last_emit[0] >= PROGRESS_INTERVAL:
-                    last_emit[0] = now
-                    self.progress.emit(done, total_, path)
-
-            result = cleanup.execute_trash(
-                self._groups,
-                self._plan,
-                self._trash_fn,
-                cancel_flag=self._cancel_flag,
-                progress_cb=on_progress,
-                protection=self._protection,
-            )
-            self.finished.emit(result)
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        """Signal the trash to stop. run() still emits finished."""
-        self._cancel_flag.set()
+    def _work(self) -> None:
+        """Execute the plan, write the undo log, emit finished ((result,),)."""
+        result = cleanup.execute_trash(
+            self._groups,
+            self._plan,
+            self._trash_fn,
+            cancel_flag=self.cancel_flag,
+            progress_cb=self.report_progress,
+            protection=self._protection,
+        )
+        if self._log_path is not None:
+            try:
+                cleanup.append_log(
+                    self._log_path, result["moved"], result.get("destinations")
+                )
+            except OSError as e:
+                result["log_error"] = (
+                    f"The {len(result['moved'])} file(s) are already in the Trash, "
+                    f"but the undo log could not be written ({e}) - Undo is unavailable "
+                    "for this batch."
+                )
+                result["log_traceback"] = traceback.format_exc()
+        self.finished.emit((result,))
 
 
-class TraceWorker(QObject):
+class TraceWorker(CountedWorker):
     """Traces what depends on a list of files, in a worker thread."""
-
-    progress = Signal(int, int, str)       # done, total, path
-    finished = Signal(object, list, bool)  # {path: evidence}, notes, cancelled
-    failed = Signal(str)                   # error message
 
     def __init__(self, paths, roots):
         super().__init__()
         self._paths = list(paths)
         self._roots = list(roots)
-        self._cancel_flag = threading.Event()
 
-    def run(self):
-        """Trace the files and emit finished (or failed on error)."""
-        try:
-            last_emit = [0.0]
-
-            def on_progress(done: int, total: int, path: str) -> None:
-                now = time.monotonic()
-                if done >= total or now - last_emit[0] >= PROGRESS_INTERVAL:
-                    last_emit[0] = now
-                    self.progress.emit(done, total, path)
-
-            results, notes = tracing.trace_files(
-                self._paths,
-                roots=self._roots,
-                progress_cb=on_progress,
-                cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(results, notes, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        """Signal the trace to stop. run() still emits finished (partial results)."""
-        self._cancel_flag.set()
+    def _work(self) -> None:
+        """Trace the files; finished (({path: evidence}, notes, cancelled),)."""
+        results, notes = tracing.trace_files(
+            self._paths,
+            roots=self._roots,
+            progress_cb=self.report_progress,
+            cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((results, notes, self.cancel_flag.is_set()))
 
 
-class DamagedWorker(QObject):
+class DamagedWorker(CountedWorker):
     """Scans folders and looks for unreadable images that have a readable twin."""
-
-    progress = Signal(int, int, str)  # done, total, path
-    finished = Signal(list, bool)     # findings, cancelled
-    failed = Signal(str)              # error message
 
     def __init__(self, roots, skip_hidden=True, skip_projects=True):
         super().__init__()
         self._roots = list(roots)
         self._skip_hidden = skip_hidden
         self._skip_projects = skip_projects
-        self._cancel_flag = threading.Event()
 
-    def run(self):
-        """Scan, look for damaged copies and emit finished (or failed on error)."""
-        try:
-            entries, _ = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            last_emit = [0.0]
-
-            def on_progress(done: int, total: int, path: str) -> None:
-                now = time.monotonic()
-                if done >= total or now - last_emit[0] >= PROGRESS_INTERVAL:
-                    last_emit[0] = now
-                    self.progress.emit(done, total, path)
-
-            findings = damaged.find_damaged(
-                entries, progress_cb=on_progress, cancel_flag=self._cancel_flag
-            )
-            self.finished.emit(findings, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        """Signal the search to stop. run() still emits finished."""
-        self._cancel_flag.set()
+    def _work(self) -> None:
+        """Scan, look for damaged copies; finished ((findings, cancelled),)."""
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        findings = damaged.find_damaged(
+            entries, progress_cb=self.report_progress, cancel_flag=self.cancel_flag
+        )
+        self.finished.emit((findings, self.cancel_flag.is_set()))
 
 
-class MusicWorker(QObject):
+class MusicWorker(PhasedWorker):
     """Scans folders and finds duplicate music (identical audio and same tune).
 
     The audio modules are imported here, not at the top of the file, so the app
     starts even when the optional audio packages are not installed.
     """
-
-    progress = Signal(str, int, int)  # phase, done, total
-    finished = Signal(list, bool)     # groups, cancelled
-    failed = Signal(str)              # error message
 
     def __init__(self, roots, threshold, cache_path, skip_hidden=True,
                  skip_projects=True, use_fingerprint=True):
@@ -315,51 +342,39 @@ class MusicWorker(QObject):
         self._skip_hidden = skip_hidden
         self._skip_projects = skip_projects
         self._use_fingerprint = use_fingerprint
-        self._cancel_flag = threading.Event()
 
-    def run(self):
-        """Scan, find the groups and emit finished (or failed on error)."""
-        try:
-            import music
+    def _work(self) -> None:
+        """Scan, find the groups; finished ((groups, cancelled),)."""
+        import music
 
-            entries, _ = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            last = {"t": 0.0, "phase": ""}
-
-            def on_progress(phase: str, done: int, total: int) -> None:
-                now = time.monotonic()
-                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
-                    last["t"], last["phase"] = now, phase
-                    self.progress.emit(phase, done, total)
-
-            groups = music.find_music_duplicates(
-                entries,
-                cache_path=self._cache_path,
-                threshold=self._threshold,
-                use_fingerprint=self._use_fingerprint,
-                progress_cb=on_progress,
-                cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(groups, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        """Signal the search to stop. run() still emits finished."""
-        self._cancel_flag.set()
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        groups = music.find_music_duplicates(
+            entries,
+            cache_path=self._cache_path,
+            threshold=self._threshold,
+            use_fingerprint=self._use_fingerprint,
+            progress_cb=self.report_progress,
+            cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((groups, self.cancel_flag.is_set()))
 
 
-class ScanWorker(QObject):
-    """Scans roots in a worker thread and emits progress/finished/failed."""
+class ScanWorker(BaseWorker):
+    """Scans roots in a worker thread and emits progress/finished/failed.
+
+    Its progress shape ((files_found, current_dir), no total) matches the
+    scanner's own callback, and scanner.py already throttles it to every
+    0.2 s - so it passes the signal straight through instead of going
+    through CountedWorker's (done, total, path) gate.
+    """
 
     progress = Signal(int, str)        # files_found, current_dir
-    finished = Signal(list, int, int)  # groups, total_files_scanned, skipped
-    failed = Signal(str)               # error message
 
     def __init__(self, roots, mode, case_sensitive, include_empty, skip_hidden=False,
                  skip_projects=False):
@@ -370,32 +385,146 @@ class ScanWorker(QObject):
         self._case_sensitive = case_sensitive
         self._include_empty = include_empty
         self._skip_hidden = skip_hidden
-        self._cancel_flag = threading.Event()
 
-    def run(self):
-        """Scan, build groups and emit finished (or failed on error)."""
-        try:
-            entries, skipped = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                progress_cb=self._on_progress,
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            groups = build_groups(
-                entries, self._mode, self._case_sensitive, self._include_empty
-            )
-            self.finished.emit(groups, len(entries), skipped)
-        except Exception as e:
-            self.failed.emit(str(e))
+    def _work(self) -> None:
+        """Scan, build groups; finished ((groups, total_files, skipped),)."""
+        entries, skipped = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            progress_cb=self.progress.emit,
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        groups = build_groups(
+            entries, self._mode, self._case_sensitive, self._include_empty
+        )
+        self.finished.emit((groups, len(entries), skipped))
 
-    def _on_progress(self, files_found, current_dir):
-        self.progress.emit(files_found, current_dir)
 
-    def cancel(self):
-        """Signal the scan to stop. run() still emits finished with partial results."""
-        self._cancel_flag.set()
+class ImageWorker(PhasedWorker):
+    """Scans folders and finds near-duplicate pictures (see images.py)."""
+
+    def __init__(self, roots, max_bits, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._max_bits = max_bits
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+
+    def _work(self) -> None:
+        """Scan, match the pictures; finished ((groups, cancelled),)."""
+        import images  # needs numpy: imported here so the app starts without it
+
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        groups = images.find_image_duplicates(
+            entries, cache_path=self._cache_path, max_bits=self._max_bits,
+            progress_cb=self.report_progress, cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((groups, self.cancel_flag.is_set()))
+
+
+class VideoWorker(PhasedWorker):
+    """Scans folders and finds the same video saved more than once (see videos.py)."""
+
+    def __init__(self, roots, max_bits, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._max_bits = max_bits
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+
+    def _work(self) -> None:
+        """Scan, match the videos; finished ((groups, cancelled),)."""
+        import videos  # needs av + numpy: imported here so the app starts without them
+
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        groups = videos.find_video_duplicates(
+            entries, cache_path=self._cache_path, max_bits=self._max_bits,
+            progress_cb=self.report_progress, cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((groups, self.cancel_flag.is_set()))
+
+
+class ModelWorker(PhasedWorker):
+    """Scans folders and finds the same 3D model (STL) saved more than once (see models.py)."""
+
+    def __init__(self, roots, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+
+    def _work(self) -> None:
+        """Scan, match the models; finished ((result, cancelled),)."""
+        import models  # needs numpy: imported here so the app starts without it
+
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        result = models.find_model_matches(
+            entries, cache_path=self._cache_path,
+            progress_cb=self.report_progress, cancel_flag=self.cancel_flag,
+        )
+        # find_model_matches returns None on cancel; an empty result keeps the
+        # GUI's payload shape one thing either way.
+        self.finished.emit((result or {"files": [], "edges": []}, self.cancel_flag.is_set()))
+
+
+class UndoWorker(BaseWorker):
+    """Restores the most recent Trash batch (cleanup.undo_last) in a thread.
+
+    No progress signal: undo_last reports none, and the batch is normally
+    small (one trash run) - even on a network share it finishes quickly.
+    """
+
+    def __init__(self, log_path, entries):
+        super().__init__()
+        self._log_path = log_path
+        self._entries = entries
+
+    def _work(self) -> None:
+        """Undo the batch; finished ((result,),)."""
+        result = cleanup.undo_last(self._log_path, self._entries)
+        self.finished.emit((result,))
+
+
+class ExportWorker(BaseWorker):
+    """Writes the results CSV (export.export_csv) in a thread.
+
+    A huge result set (hundreds of thousands of rows) takes seconds to write,
+    which used to freeze the window behind the Export button.
+    """
+
+    def __init__(self, groups, path):
+        super().__init__()
+        self._groups = groups
+        self._path = path
+
+    def _work(self) -> None:
+        """Export; finished ((rows, path),) - the path rides along so the GUI
+        needs no extra state to report where it wrote."""
+        n = export.export_csv(self._groups, self._path)
+        self.finished.emit((n, self._path))
 
 
 if __name__ == "__main__":
@@ -495,6 +624,93 @@ if __name__ == "__main__":
         f"cancelled verify: expected a list, got {type(cancelled_groups)}"
     )
 
+    # --- BaseWorker: cancel flag, traceback on failure, progress throttle ---
+    class _Boom(BaseWorker):
+        def _work(self):
+            raise ValueError("boom")
+
+    boom = _Boom()
+    failures = []
+    boom.failed.connect(lambda msg, tb: failures.append((msg, tb)))
+    boom.run()
+    assert failures and failures[0][0] == "boom", failures
+    # The traceback is the point: an AppImage has no terminal.
+    assert "Traceback" in failures[0][1] and "ValueError: boom" in failures[0][1]
+
+    class _CountedProbe(CountedWorker):
+        def _work(self):
+            pass
+
+    probe = _CountedProbe()
+    probe.cancel()
+    assert probe.cancel_flag.is_set()
+    emitted = []
+    probe.progress.connect(lambda d, t, p: emitted.append((d, t)))
+    probe.report_progress(1, 10, "/a")    # first call: the throttle window is empty
+    probe.report_progress(2, 10, "/b")    # immediate second call: throttled away
+    probe.report_progress(10, 10, "/c")   # the final update always goes out
+    assert emitted == [(1, 10), (10, 10)], emitted
+
+    class _PhaseProbe(PhasedWorker):
+        def _work(self):
+            pass
+
+    phase_probe = _PhaseProbe()
+    phases = []
+    phase_probe.progress.connect(lambda ph, d, t: phases.append(ph))
+    phase_probe.report_progress("Reading", 1, 10)   # new phase: goes out
+    phase_probe.report_progress("Reading", 2, 10)   # same phase, throttled window: held
+    phase_probe.report_progress("Hashing", 3, 10)   # new phase: always goes out
+    assert phases == ["Reading", "Hashing"], phases
+
+    # --- TrashWorker: an unwritable undo log must not lose the result ---
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _src = os.path.join(_td, "a.txt")
+        _keep = os.path.join(_td, "b.txt")
+        for _p in (_src, _keep):
+            with open(_p, "w") as _fh:
+                _fh.write("same")
+        _st = os.stat(_src)
+        _files = [{"name": n, "folder": _td, "size": _st.st_size, "mtime": os.stat(os.path.join(_td, n)).st_mtime}
+                  for n in ("a.txt", "b.txt")]
+        _groups = [{"title": "a", "size": _st.st_size, "files": _files}]
+        _plan, _ = cleanup.plan_trash(_groups, {_src})
+        _got, _failed = [], []
+
+        def _fake_trash(p):
+            dest = os.path.join(_td, "trashed_" + os.path.basename(p))
+            os.rename(p, dest)
+            return dest
+
+        # log path is inside a regular FILE, so makedirs/open raise OSError
+        _blocker = os.path.join(_td, "blocker")
+        open(_blocker, "w").close()
+        _tw = TrashWorker(_groups, _plan, _fake_trash, log_path=os.path.join(_blocker, "log.txt"))
+        _tw.finished.connect(lambda payload: _got.append(payload))
+        _tw.failed.connect(lambda m, t: _failed.append(m))
+        _tw.run()
+        assert not _failed and len(_got) == 1, (_got, _failed)
+        _res = _got[0][0]
+        assert _res["moved"] == [_src] and not os.path.exists(_src), _res
+        assert "undo log could not be written" in _res["log_error"], _res
+        assert "Traceback" in _res["log_traceback"]
+        # with a good log path there is no log_error
+        _got.clear()
+        _ok = os.path.join(_td, "log.txt")
+        with open(os.path.join(_td, "c.txt"), "w") as _fh:
+            _fh.write("same")
+        _cst = os.stat(os.path.join(_td, "c.txt"))
+        _g2 = [{"title": "c", "size": _cst.st_size, "files": [
+            {"name": "c.txt", "folder": _td, "size": _cst.st_size, "mtime": _cst.st_mtime},
+            {"name": "b.txt", "folder": _td, "size": _cst.st_size, "mtime": os.stat(_keep).st_mtime}]}]
+        _p3, _ = cleanup.plan_trash(_g2, {os.path.join(_td, "c.txt")})
+        _tw2 = TrashWorker(_g2, _p3, _fake_trash, log_path=_ok)
+        _tw2.finished.connect(lambda payload: _got.append(payload))
+        _tw2.run()
+        assert _got and "log_error" not in _got[0][0], _got
+        assert os.path.isfile(_ok)
+
     # --- hidden / app-data folder exclusion ---
     import shutil
     import tempfile
@@ -580,145 +796,146 @@ if __name__ == "__main__":
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    # --- ImageWorker / VideoWorker / ModelWorker (need the optional extras) ---
+    # A tiny picture pair, video clip pair and STL pair; each worker runs on
+    # the calling thread (run() is a plain method) and its signals are
+    # collected synchronously. Skipped where the extras are not installed -
+    # the app itself must start without them.
+    try:
+        import av
+        import numpy as np
+        HAVE_EXTRAS = True
+    except ImportError:
+        HAVE_EXTRAS = False
+
+    if HAVE_EXTRAS:
+        import struct
+
+        from PySide6.QtGui import QColor, QImage
+
+        tmp = tempfile.mkdtemp()
+        try:
+            img = QImage(64, 48, QImage.Format_RGB32)
+            for y in range(48):
+                for x in range(64):
+                    img.setPixelColor(x, y, QColor((x * 3) % 256, (y * 5) % 256, 128))
+            assert img.save(os.path.join(tmp, "pic.jpg"), "JPEG")
+            shutil.copyfile(os.path.join(tmp, "pic.jpg"), os.path.join(tmp, "pic copy.jpg"))
+
+            # A busy clip (moving coloured rectangles): a flat clip fingerprints
+            # too few informative frames (videos.MIN_INFORMATIVE).
+            rnd = np.random.default_rng(7)
+            rects = [(int(rnd.integers(0, 56)), int(rnd.integers(0, 32)),
+                      int(rnd.integers(10, 25)), int(rnd.integers(10, 25)),
+                      rnd.integers(0, 256, 3)) for _ in range(6)]
+            video = os.path.join(tmp, "clip.mp4")
+            with av.open(video, "w") as out:
+                stream = out.add_stream("mpeg4", rate=12)
+                stream.width, stream.height, stream.pix_fmt = 96, 72, "yuv420p"
+                for n in range(24):
+                    img = np.full((72, 96, 3), 40, np.uint8)
+                    for (x, y, rw, rh, col) in rects:
+                        x2 = (x + n) % (96 - rw)
+                        y2 = (y + n) % (72 - rh)
+                        img[y2:y2 + rh, x2:x2 + rw] = col
+                    frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+                    for packet in stream.encode(frame):
+                        out.mux(packet)
+                for packet in stream.encode(None):
+                    out.mux(packet)
+            shutil.copyfile(video, os.path.join(tmp, "clip copy.mp4"))
+
+            # One tetrahedron (4 triangles), written twice.
+            verts = [(0, 0, 0), (10, 0, 0), (5, 20, 0), (5, 10, 15)]
+            tris = [(0, 1, 2), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+            stl = b"\0" * 80 + struct.pack("<I", len(tris))
+            for tri in tris:
+                stl += struct.pack("<3f", 0, 0, 0)
+                for k in tri:
+                    stl += struct.pack("<3f", *verts[k])
+                stl += b"\0\0"
+            with open(os.path.join(tmp, "box.stl"), "wb") as fh:
+                fh.write(stl)
+            shutil.copyfile(os.path.join(tmp, "box.stl"), os.path.join(tmp, "box copy.stl"))
+
+            def run_job(worker):
+                """Run a worker here and now; return its (payload,) or error."""
+                seen = []
+                worker.finished.connect(lambda payload: seen.append(payload))
+                worker.failed.connect(lambda m, tb: seen.append(("FAILED", m, tb)))
+                worker.run()
+                assert len(seen) == 1, f"expected one signal, got {seen}"
+                return seen[0]
+
+            payload = run_job(ImageWorker([tmp], 12, None))
+            assert payload[1] is False, payload          # not cancelled
+            groups = payload[0]
+            assert len(groups) == 1 and len(groups[0]["files"]) == 2, groups
+
+            payload = run_job(VideoWorker([tmp], 10, None))
+            assert payload[1] is False, payload
+            groups = payload[0]
+            assert len(groups) == 1 and len(groups[0]["files"]) == 2, groups
+
+            payload = run_job(ModelWorker([tmp], None))
+            assert payload[1] is False, payload
+            result = payload[0]
+            assert len(result["files"]) == 2 and len(result["edges"]) == 1, result
+
+            # Cancelled before it starts: the matchers return empty results and
+            # the payload says so (models.py returns None -> the worker's
+            # `result or {...}` keeps the shape).
+            for worker in (ImageWorker([tmp], 12, None),
+                           VideoWorker([tmp], 10, None),
+                           ModelWorker([tmp], None)):
+                worker.cancel()
+                payload = run_job(worker)
+                assert payload[1] is True, payload
+                empty = payload[0]
+                count = len(empty) if isinstance(empty, list) else len(empty["files"])
+                assert count == 0, payload
+
+            # UndoWorker + ExportWorker: the two jobs with no progress signal.
+            log = os.path.join(tmp, "undo-log.txt")
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            group_files = []
+            for name in ("a.txt", "keeper.txt"):   # S5 needs a keeper of the group
+                full = os.path.join(src, name)
+                with open(full, "wb") as fh:
+                    fh.write(b"x")
+                os.utime(full, (1.0, 1.0))          # S4/S5 compare the recorded mtime
+                group_files.append(
+                    {"name": name, "size": 1, "folder": src, "mtime": 1.0}
+                )
+
+            def _trash(path):
+                dest = os.path.join(tmp, "moved-" + os.path.basename(path))
+                shutil.move(path, dest)
+                return dest
+
+            plan_result = cleanup.execute_trash(
+                [{"title": "a", "size": 1, "files": group_files}],
+                [{"path": os.path.join(src, "a.txt"), "name": "a.txt", "size": 1,
+                  "mtime": 1.0, "group_index": 0}],
+                _trash,
+            )
+            assert plan_result["moved"] == [os.path.join(src, "a.txt")], plan_result
+            cleanup.append_log(log, plan_result["moved"], plan_result["destinations"])
+            entries_pending = cleanup.pending_undo(log)
+            assert len(entries_pending) == 1, entries_pending
+            payload = run_job(UndoWorker(log, entries_pending))
+            assert payload[0]["restored"] == [os.path.join(src, "a.txt")], payload
+            assert cleanup.pending_undo(log) == []
+
+            csv_path = os.path.join(tmp, "out.csv")
+            payload = run_job(ExportWorker(exact, csv_path))
+            assert payload[0] > 0 and payload[1] == csv_path, payload
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as fh:
+                assert len(fh.read().splitlines()) > 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        print("ImageWorker/VideoWorker/ModelWorker checks skipped (no numpy/av)")
+
     print("WORKER SELFTEST OK")
-
-
-class ImageWorker(QObject):
-    """Scans folders and finds near-duplicate pictures (see images.py)."""
-
-    progress = Signal(str, int, int)  # phase, done, total
-    finished = Signal(list, bool)     # groups, cancelled
-    failed = Signal(str)              # error message
-
-    def __init__(self, roots, max_bits, cache_path, skip_hidden=True, skip_projects=True):
-        super().__init__()
-        self._roots = list(roots)
-        self._max_bits = max_bits
-        self._cache_path = cache_path
-        self._skip_hidden = skip_hidden
-        self._skip_projects = skip_projects
-        self._cancel_flag = threading.Event()
-
-    def run(self):
-        try:
-            import images  # needs numpy: imported here so the app starts without it
-
-            entries, _ = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            last = {"t": 0.0, "phase": ""}
-
-            def on_progress(phase: str, done: int, total: int) -> None:
-                now = time.monotonic()
-                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
-                    last["t"], last["phase"] = now, phase
-                    self.progress.emit(phase, done, total)
-
-            groups = images.find_image_duplicates(
-                entries, cache_path=self._cache_path, max_bits=self._max_bits,
-                progress_cb=on_progress, cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(groups, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        self._cancel_flag.set()
-
-
-class VideoWorker(QObject):
-    """Scans folders and finds the same video saved more than once (see videos.py)."""
-
-    progress = Signal(str, int, int)  # phase, done, total
-    finished = Signal(list, bool)     # groups, cancelled
-    failed = Signal(str)              # error message
-
-    def __init__(self, roots, max_bits, cache_path, skip_hidden=True, skip_projects=True):
-        super().__init__()
-        self._roots = list(roots)
-        self._max_bits = max_bits
-        self._cache_path = cache_path
-        self._skip_hidden = skip_hidden
-        self._skip_projects = skip_projects
-        self._cancel_flag = threading.Event()
-
-    def run(self):
-        try:
-            import videos  # needs av + numpy: imported here so the app starts without them
-
-            entries, _ = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            last = {"t": 0.0, "phase": ""}
-
-            def on_progress(phase: str, done: int, total: int) -> None:
-                now = time.monotonic()
-                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
-                    last["t"], last["phase"] = now, phase
-                    self.progress.emit(phase, done, total)
-
-            groups = videos.find_video_duplicates(
-                entries, cache_path=self._cache_path, max_bits=self._max_bits,
-                progress_cb=on_progress, cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(groups, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        self._cancel_flag.set()
-
-
-class ModelWorker(QObject):
-    """Scans folders and finds the same 3D model (STL) saved more than once (see models.py)."""
-
-    progress = Signal(str, int, int)  # phase, done, total
-    finished = Signal(dict, bool)     # result {"files", "edges"}, cancelled
-    failed = Signal(str)              # error message
-
-    def __init__(self, roots, cache_path, skip_hidden=True, skip_projects=True):
-        super().__init__()
-        self._roots = list(roots)
-        self._cache_path = cache_path
-        self._skip_hidden = skip_hidden
-        self._skip_projects = skip_projects
-        self._cancel_flag = threading.Event()
-
-    def run(self):
-        try:
-            import models  # needs numpy: imported here so the app starts without it
-
-            entries, _ = scan(
-                self._roots,
-                exclude_dirs_for(self._roots, self._skip_hidden),
-                cancel_flag=self._cancel_flag,
-                skip_hidden=self._skip_hidden,
-                skip_projects=self._skip_projects,
-            )
-            last = {"t": 0.0, "phase": ""}
-
-            def on_progress(phase: str, done: int, total: int) -> None:
-                now = time.monotonic()
-                if phase != last["phase"] or done >= total or now - last["t"] >= PROGRESS_INTERVAL:
-                    last["t"], last["phase"] = now, phase
-                    self.progress.emit(phase, done, total)
-
-            result = models.find_model_matches(
-                entries, cache_path=self._cache_path,
-                progress_cb=on_progress, cancel_flag=self._cancel_flag,
-            )
-            self.finished.emit(result or {"files": [], "edges": []}, self._cancel_flag.is_set())
-        except Exception as e:
-            self.failed.emit(str(e))
-
-    def cancel(self):
-        self._cancel_flag.set()
-

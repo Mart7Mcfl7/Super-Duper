@@ -91,7 +91,13 @@ def filter_by_size(
 
 
 def _self_test() -> None:
-    """Run assert checks on normalize_name. Raises AssertionError on failure."""
+    """Run assert checks on all four public functions. Raises AssertionError on failure.
+
+    The data is built in memory (FileEntry is a plain dataclass), so the
+    self-test needs no folder on disk - `python matching.py` works with no
+    arguments.
+    """
+    # --- normalize_name ---
     assert normalize_name("report (1).pdf") == "report.pdf"
     assert normalize_name("report (2).pdf") == "report.pdf"
     assert normalize_name("Copy of report.pdf") == "report.pdf"
@@ -120,10 +126,45 @@ def _self_test() -> None:
     assert normalize_name("photocopy (2).jpg") == "photocopy.jpg"
     assert normalize_name("photocopy.txt") == "photocopy.txt"
 
+    # --- group_by_exact_name ---
+    def fe(name: str, size: int) -> FileEntry:
+        return FileEntry(path=f"/somewhere/{name}", name=name, size=size, mtime=0.0)
+
+    files = [fe("Report.pdf", 10), fe("report.pdf", 10), fe("report.pdf", 20), fe("solo.txt", 5)]
+    groups = group_by_exact_name(files)
+    assert set(groups) == {"report.pdf"}, groups          # case-insensitive key, 2+ only
+    assert len(groups["report.pdf"]) == 3
+    cs = group_by_exact_name(files, case_sensitive=True)
+    assert set(cs) == {"report.pdf"}, cs                  # "Report.pdf" alone is not a group
+    assert len(cs["report.pdf"]) == 2
+    assert group_by_exact_name([fe("lonely.txt", 1)]) == {}
+
+    # --- group_by_similar_name ---
+    files = [fe("report.pdf", 10), fe("report (1).pdf", 10), fe("Copy of report.pdf", 10),
+             fe("photo1.jpg", 3), fe("photo2.jpg", 3)]
+    groups = group_by_similar_name(files)
+    assert set(groups) == {"report.pdf"}, groups          # copy markers collapse, numbers stay
+    assert len(groups["report.pdf"]) == 3
+    ie = group_by_similar_name(files, ignore_extension=True)
+    assert set(ie) == {"report"}, ie
+    assert len(ie["report"]) == 3
+
+    # --- filter_by_size (incl. the zero-byte-skip rule) ---
+    groups = {"report.pdf": [fe("report.pdf", 10), fe("report (1).pdf", 10),
+                             fe("report copy.pdf", 20), fe("empty.pdf", 0), fe("empty (1).pdf", 0)]}
+    by_size = filter_by_size(groups)
+    # the zero-byte pair is skipped, the lone 20-byte file has no partner -> one group only
+    assert set(by_size) == {("report.pdf", 10)}, by_size
+    assert len(by_size[("report.pdf", 10)]) == 2
+    by_size = filter_by_size(groups, include_empty=True)
+    assert set(by_size) == {("report.pdf", 10), ("report.pdf", 0)}, by_size
+    assert len(by_size[("report.pdf", 0)]) == 2
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Group duplicate files by name/size.")
-    parser.add_argument("folder", help="Folder to scan")
+    parser.add_argument("folder", nargs="?", default=None,
+                        help="Folder to scan (omit to run the self-test only)")
     parser.add_argument(
         "--exclude",
         nargs="*",
@@ -133,7 +174,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     _self_test()
-    print("Self-tests passed.")
+    print("matching self-test OK")
+    if args.folder is None:
+        raise SystemExit(0)
 
     entries, skipped = scan([args.folder], set(args.exclude))
     root = os.path.abspath(args.folder)

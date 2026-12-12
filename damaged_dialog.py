@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 import thumbs
+import util
 
 MAX_THUMB_ROWS = 150  # twin thumbnails are decoded in the GUI thread: keep it small
 DEFAULT_TOLERANCE = 5  # percent
@@ -33,15 +34,6 @@ INTRO = (
     "twin's thumbnail and double-click either file to open it before you decide. "
     "Nothing is selected for you; removed files go to the Trash and can be undone."
 )
-
-
-def _fmt_size(n: int) -> str:
-    value = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{n} B"
 
 
 def _twin_icon(path: str):
@@ -129,10 +121,10 @@ class DamagedDialog(QDialog):
             self._table.setItem(r, 0, check)
             cells = [
                 (1, f.path, Qt.AlignLeft),
-                (2, _fmt_size(f.size), Qt.AlignRight),
+                (2, util.format_size(f.size), Qt.AlignRight),
                 (3, datetime.fromtimestamp(f.mtime).strftime("%Y-%m-%d %H:%M"), Qt.AlignLeft),
                 (4, f.twin_path, Qt.AlignLeft),
-                (5, _fmt_size(f.twin_size), Qt.AlignRight),
+                (5, util.format_size(f.twin_size), Qt.AlignRight),
                 (6, f"{f.gap:.1%}", Qt.AlignRight),
             ]
             for col, text, align in cells:
