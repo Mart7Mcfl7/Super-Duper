@@ -528,7 +528,13 @@ class ExportWorker(BaseWorker):
 
 
 if __name__ == "__main__":
-    testdata = Path(__file__).parent / "testdata"
+    # testdata/ is not in the repo, so build the same tree in a temp folder.
+    import tempfile
+    from make_test_data import write_tree
+
+    tmp = tempfile.TemporaryDirectory()
+    testdata = Path(tmp.name).resolve()
+    write_tree(testdata)
     entries, skipped = scan([str(testdata)], set())
 
     # exact, defaults -> 3 groups (big_file.bin, dup_a.txt, large_pair.bin)

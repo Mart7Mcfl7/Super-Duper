@@ -273,7 +273,13 @@ if __name__ == "__main__":
     from scanner import scan
     from matching import group_by_exact_name, filter_by_size
 
-    testdata = Path(__file__).parent / "testdata"
+    # testdata/ is not in the repo, so build the same tree in a temp folder.
+    import tempfile
+    from make_test_data import write_tree
+
+    tmp = tempfile.TemporaryDirectory()
+    testdata = Path(tmp.name).resolve()
+    write_tree(testdata)
     entries, skipped = scan([str(testdata)], set())
 
     def rel(path: str) -> str:
