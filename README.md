@@ -20,7 +20,7 @@ Finds duplicate files and moves the extra copies to the system Trash. It also fi
 ## Install
 
 ### Portable app (easiest)
-Download `Super_Duper-<version>-x86_64.AppImage` from the [latest release](https://github.com/Mart7Mcfl7/Super-Duper/releases/latest), then make it executable and run it:
+There is no prebuilt download at the moment, so either [build the AppImage yourself](#building-the-appimage) or run from source. To start a built AppImage, make it executable and run it:
 
     chmod +x Super_Duper-*-x86_64.AppImage
     ./Super_Duper-*-x86_64.AppImage
