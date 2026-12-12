@@ -184,4 +184,8 @@ Tested on a real folder of 165 STLs (2.2 GB, 43 million triangles): the known re
 This is a beta. Bug reports and ideas are welcome as GitHub issues. If you report a wrong match, say which Strict / Normal / Loose setting you used and what the two files are. If something failed unexpectedly, attach `errors.log` from the app data folder.
 
 ## License
-MIT, see [LICENSE](LICENSE).
+Copyright (C) 2026 Mart7Mcfl7
+
+Super Duper is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+Versions up to and including v0.1.9-beta were released under the MIT License.
