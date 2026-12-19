@@ -39,7 +39,7 @@ jobs:
 
       - name: Module self-tests
         run: |
-          for m in util grouping matching scanner cleanup hashing tracing damaged \
+          for m in util grouping matching scanner folder_rules cleanup hashing tracing damaged \
                    timing export netfolders migrate make_test_data audio audiocache cache \
                    poolrun fingerprint images videos models meshpreview renderer \
                    previewcache music worker thumbs compare_dialog review_base preview_panel; do

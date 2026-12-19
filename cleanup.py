@@ -18,6 +18,7 @@ import tempfile
 import threading
 from datetime import datetime
 
+import folder_rules
 from scanner import PROJECT_MARKERS  # used by Protection._has_marker below
 
 
@@ -72,6 +73,7 @@ class Protection:
       * on the safe list (files / folders added after a usage trace), or
       * inside an operating-system folder (/usr, /etc, /opt, /var, ...), or
       * inside one of the user's "keep" folders, or
+      * inside a folder matched by a "Keep" folder rule (folder_rules), or
       * (protect_projects) inside a project folder, i.e. a folder below the
         scan roots that contains a PROJECT_MARKERS entry (.git, package.json,
         pyproject.toml ...). A scan root you chose
@@ -82,8 +84,11 @@ class Protection:
     """
 
     def __init__(self, keep_dirs=(), roots=(), protect_projects=True,
-                 safe_files=(), safe_dirs=()):
+                 safe_files=(), safe_dirs=(), folder_rules=None):
         self.keep_dirs = [_real(d) for d in keep_dirs if d]
+        # folder_rules.FolderRules (or None): Keep rules protect here, and
+        # auto_select reads the "Prefer to remove" rules from this attribute.
+        self.folder_rules = folder_rules
         self.safe_files = {_real(f) for f in safe_files if f}
         self.safe_dirs = [_real(d) for d in safe_dirs if d]
         self.roots = [_real(r) for r in roots if r]
@@ -107,9 +112,13 @@ class Protection:
         return result
 
     def in_keep_folder(self, path):
-        """True if path is inside one of the user's keep folders."""
-        real = _real(os.path.dirname(os.path.abspath(path)))
-        return any(_under(real, folder) for folder in self.keep_dirs)
+        """True if path is inside a keep folder or a folder kept by a rule."""
+        parent = os.path.dirname(os.path.abspath(path))
+        real = _real(parent)
+        if any(_under(real, folder) for folder in self.keep_dirs):
+            return True
+        rules = self.folder_rules
+        return bool(rules and rules.match_dir(parent, folder_rules.KEEP))
 
     def _reason_for_dir(self, parent):
         real = _real(parent)
@@ -119,6 +128,10 @@ class Protection:
         for folder in self.keep_dirs:
             if _under(real, folder):
                 return f"inside kept folder {folder}"
+        if self.folder_rules:
+            pattern = self.folder_rules.match_dir(parent, folder_rules.KEEP)
+            if pattern:
+                return f'inside a folder named "{pattern}" (Keep rule)'
         for folder in self.safe_dirs:
             if _under(real, folder):
                 return f"inside safe-listed folder {folder}"
@@ -156,7 +169,7 @@ class Protection:
             d = up
 
 
-def auto_select(groups, keep="oldest", protection=None):
+def auto_select(groups, keep="oldest", protection=None, rules=None):
     """Return the set of full paths to select in every group of 2+ files.
 
     Which file survives, per group:
@@ -167,12 +180,18 @@ def auto_select(groups, keep="oldest", protection=None):
         must never turn its identical siblings into deletion targets.
       * Otherwise keep="oldest" keeps the smallest mtime, "newest" the
         largest, "shortest" the shortest path. Ties are broken by path, so
-        the result is deterministic.
+        the result is deterministic. "Prefer to remove" folder rules come
+        first: a copy outside such folders is always kept over one inside,
+        and if every copy is inside, the rule has no effect.
+    rules is a folder_rules.FolderRules; by default protection.folder_rules.
     Groups made only of empty files are never auto-selected. Raises
     ValueError for an unknown keep value.
     """
     if keep not in ("oldest", "newest", "shortest"):
         raise ValueError(f"unknown keep value: {keep!r}")
+    if rules is None and protection is not None:
+        rules = getattr(protection, "folder_rules", None)
+    spare = rules.is_spare if rules and rules.has(folder_rules.SPARE) else (lambda _p: False)
     selected = set()
     for group in groups:
         files = group.get("files") or []
@@ -188,11 +207,12 @@ def auto_select(groups, keep="oldest", protection=None):
                     selected.update(p for p, _ in entries if p not in protected)
                 continue
         if keep == "oldest":
-            keeper = min(entries, key=lambda e: (e[1]["mtime"], e[0]))[0]
+            keeper = min(entries, key=lambda e: (spare(e[0]), e[1]["mtime"], e[0]))[0]
         elif keep == "newest":
-            keeper = min(entries, key=lambda e: (-e[1]["mtime"], e[0]))[0]
+            keeper = min(entries, key=lambda e: (spare(e[0]), -e[1]["mtime"], e[0]))[0]
         else:
-            keeper = min(entries, key=lambda e: (len(e[0]), e[1]["mtime"], e[0]))[0]
+            keeper = min(entries, key=lambda e: (spare(e[0]), len(e[0]),
+                                                 e[1]["mtime"], e[0]))[0]
         selected.update(p for p, _ in entries if p != keeper)
     return selected
 
@@ -857,6 +877,35 @@ if __name__ == "__main__":
         assert auto_select([g4], keep="shortest") == {os.path.join(other, "long_name_dir", "a.txt")}
         g5 = grp("g5", [(os.path.join(other, "b.txt"), 5.0), (os.path.join(other, "a.txt"), 5.0)])
         assert auto_select([g5], keep="oldest") == {os.path.join(other, "b.txt")}
+
+        # Folder rules. "Prefer to remove" beats oldest/newest/shortest, but
+        # never selects every copy; "Keep" protects like a keep folder.
+        sorted_ = os.path.join(td, "Tau", "Parts", "a.txt")
+        spare_a = os.path.join(td, "Tau", "_to sort", "a.txt")
+        spare_b = os.path.join(td, "Orks", "To-Sort", "deep", "a.txt")
+        fr = folder_rules.FolderRules([(folder_rules.SPARE, "to_sort")], roots=[td])
+        prot_fr = Protection(roots=[td], folder_rules=fr)
+        gs = grp("gs", [(spare_a, 1.0), (sorted_, 9.0), (spare_b, 2.0)])
+        for how in ("oldest", "newest", "shortest"):
+            assert auto_select([gs], keep=how, protection=prot_fr) == {spare_a, spare_b}, how
+            assert auto_select([gs], keep=how, rules=fr) == {spare_a, spare_b}, how
+        assert prot_fr.reason(spare_a) is None, "a spare rule must not protect anything"
+        g_all = grp("g_all", [(spare_a, 1.0), (spare_b, 2.0)])
+        assert auto_select([g_all], keep="oldest", protection=prot_fr) == {spare_b}
+        assert auto_select([gs], keep="oldest") == {sorted_, spare_b}, "no rules: unchanged"
+        kr = folder_rules.FolderRules([(folder_rules.KEEP, "painted"),
+                                       (folder_rules.SPARE, "_to sort")], roots=[td])
+        prot_kr = Protection(roots=[td], folder_rules=kr)
+        kept = os.path.join(td, "Tau", "Painted", "a.txt")
+        assert "Keep rule" in prot_kr.reason(kept) and prot_kr.in_keep_folder(kept)
+        assert prot_kr.reason(os.path.join(td, "Tau", "Painted stuff", "a.txt")) is None
+        gk = grp("gk", [(kept, 9.0), (sorted_, 1.0), (spare_a, 2.0)])
+        assert auto_select([gk], protection=prot_kr) == {sorted_, spare_a}
+        # a copy in a folder matched by BOTH kinds of rule is kept
+        both = os.path.join(td, "Tau", "_to sort", "Painted", "a.txt")
+        assert prot_kr.reason(both) and not kr.is_spare(both)
+        plan, problems = plan_trash([gk], {kept, sorted_}, protection=prot_kr)
+        assert [p_["path"] for p_ in plan] == [sorted_] and any("Keep rule" in x for x in problems)
 
         # plan_trash refuses protected files; execute_trash skips them.
         trash = os.path.join(td, "trashbin")

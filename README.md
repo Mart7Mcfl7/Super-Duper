@@ -60,6 +60,8 @@ Early builds were called Duplicate File Finder and kept their data in `~/.local/
 3. Mark the copies to remove with **Select...** (nothing is pre-selected; **Add Keep Folder...** protects the copies you want to keep). Double-click a file to open it in your default app, or select it to see it — a picture, a playable file or a rendered 3D model — in the preview panel on the right.
 4. **Move selected to Trash...**, read the confirmation, and use **Undo last Trash** if you change your mind.
 
+**Export CSV...** saves the results; **Import CSV...** opens such a list again later without a new scan. Every listed file is looked up on disk again (missing or changed files are left out and listed), and the groups come back **not verified**: run **Verify by content** before anything can be trashed.
+
 For music, pictures, videos and 3D models, use **Find music duplicates...**, **Find similar pictures...**, **Find similar videos...** or **Find similar 3D models...** and start with one folder rather than your whole library. Right-click a group and choose **Compare this group side by side...** to look at up to four copies together; facts that differ between them (size, resolution, bitrate, ...) are highlighted.
 
 ## What it finds
@@ -80,6 +82,7 @@ Each review window suggests a copy to keep and marks it, but selects nothing for
 - Nothing is pre-selected; at least one copy per group always stays.
 - Files are re-checked (size, mtime, not a symlink) right before each move.
 - **Keep folders**: files there are never trashed, and "Select..." keeps them.
+- **Folder rules**: type a folder name (e.g. `_to sort`) to cover every folder of that name in the scan. **Keep** protects them like keep folders; **Prefer to remove** makes "Select..." keep a copy from outside such folders (it never trashes anything itself, and does nothing when every copy is inside). Case, spaces, `_` and `-` are ignored, the whole folder name must match, and `*` means "anything".
 - **Project folders and unpacked apps** (containing `.git`, `.hg`, `.svn`, `package.json`, `pyproject.toml`, `Cargo.toml`, `CMakeLists.txt`, or a Firefox profile's `prefs.js`/`compatibility.ini`) are skipped and protected.
 - **Database files** (`.sqlite`, `.db`, `-wal`, `-shm`, `-journal`) are always protected.
 - Groups whose files have **different names** are labelled, and the Trash confirmation warns about them (programs often load identical files by name).
@@ -95,7 +98,7 @@ Each review window suggests a copy to keep and marks it, but selects nothing for
 Every module has a self-test, and the GUI has two integration tests:
 
     export QT_QPA_PLATFORM=offscreen     # headless-safe for the Qt modules
-    for m in util grouping matching scanner cleanup hashing tracing damaged \
+    for m in util grouping matching scanner folder_rules cleanup hashing tracing damaged \
              timing export netfolders migrate make_test_data audio audiocache cache \
              poolrun fingerprint images videos models meshpreview renderer \
              previewcache music worker thumbs compare_dialog review_base preview_panel; do

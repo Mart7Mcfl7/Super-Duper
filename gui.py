@@ -54,7 +54,9 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -71,6 +73,8 @@ from PySide6.QtWidgets import (
 
 import audio
 import cleanup
+import export
+import folder_rules
 import meshpreview
 import netfolders
 import renderer
@@ -89,7 +93,7 @@ from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from videos_dialog import VideosDialog
 from worker import (
-    DamagedWorker, ExportWorker, HashWorker, ImageWorker, MusicWorker, ScanWorker,
+    DamagedWorker, ExportWorker, HashWorker, ImportWorker, ImageWorker, MusicWorker, ScanWorker,
     TraceWorker, TrashWorker, ModelWorker, UndoWorker, VideoWorker,
 )
 
@@ -351,6 +355,9 @@ class MainWindow(QMainWindow):
         self._cancel_requested = False
         self._last_export_folder = ""
         self._verified = False
+        # Name of the CSV the shown results were imported from ("" = they came
+        # from a scan, or there are none): Scan asks before replacing them.
+        self._imported_from = ""
         self._trash_fn = self._default_trash_fn
         self._scan_roots: list[str] = []
         self._thumb_cache: "OrderedDict[str, object]" = OrderedDict()  # path -> QPixmap | reason str
@@ -485,10 +492,16 @@ class MainWindow(QMainWindow):
             self, progress=None, done_flag="_export_done",
             on_finish=self._export_finished, fail_title="Export failed",
         )
+        self._import_job = JobRunner(
+            self, progress="counted", status="Importing... checking {done}/{total} files",
+            done_flag="_import_done", on_finish=self._import_finished,
+            fail_title="Import failed",
+        )
         self._jobs = (
             self._scan_job, self._verify_job, self._trash_job, self._plan_trash_job,
             self._trace_job, self._damaged_job, self._music_job, self._images_job,
             self._videos_job, self._models_job, self._undo_job, self._export_job,
+            self._import_job,
         )
         self._start_stall_watch()
         self._build_ui()
@@ -576,6 +589,45 @@ class MainWindow(QMainWindow):
         keep_layout.addWidget(self._keep_add_btn)
         keep_layout.addWidget(self._keep_remove_btn)
         layout.addWidget(keep_row)
+
+        # 1c. Folder rules: act on every folder with a given NAME.
+        rules_row = QWidget()
+        rules_layout = QHBoxLayout(rules_row)
+        rules_label = QLabel("Folder rules:")
+        rules_label.setToolTip(
+            "Rules for every folder with a given name, wherever it is in the "
+            "scanned folders (e.g. one \"_to sort\" folder per category).\n"
+            "Keep: files there are PROTECTED, like a keep folder.\n"
+            "Prefer to remove: when a duplicate has copies inside and outside "
+            "such folders, Select... keeps a copy from outside. The rule never "
+            "trashes anything itself, and if every copy is inside, it does nothing.\n"
+            "Case, spaces, _ and - are ignored (to_sort = _To Sort). The whole "
+            "folder name must match; use * for 'anything' (e.g. new*)."
+        )
+        rules_layout.addWidget(rules_label)
+        self._rules_list = QListWidget()
+        self._rules_list.setMaximumHeight(56)
+        self._rules_list.setSelectionMode(QListWidget.ExtendedSelection)
+        self._rules_list.setToolTip(rules_label.toolTip())
+        rules_layout.addWidget(self._rules_list, stretch=1)
+        self._rule_name = QLineEdit()
+        self._rule_name.setPlaceholderText("Folder name, e.g. _to sort")
+        self._rule_name.setMinimumWidth(190)
+        self._rule_name.setToolTip(rules_label.toolTip())
+        self._rule_name.returnPressed.connect(self._on_add_rule)
+        self._rule_mode = QComboBox()
+        for mode in folder_rules.MODES:
+            self._rule_mode.addItem(folder_rules.MODE_LABELS[mode], mode)
+        self._rule_mode.setCurrentIndex(folder_rules.MODES.index(folder_rules.SPARE))
+        self._rule_add_btn = QPushButton("Add Rule")
+        self._rule_add_btn.clicked.connect(self._on_add_rule)
+        self._rule_remove_btn = QPushButton("Remove Rule")
+        self._rule_remove_btn.clicked.connect(self._on_remove_rule)
+        rules_layout.addWidget(self._rule_name)
+        rules_layout.addWidget(self._rule_mode)
+        rules_layout.addWidget(self._rule_add_btn)
+        rules_layout.addWidget(self._rule_remove_btn)
+        layout.addWidget(rules_row)
 
         # 2. Options row: mode radios + checkboxes.
         options = QWidget()
@@ -666,6 +718,13 @@ class MainWindow(QMainWindow):
         self._export_btn = QPushButton("Export CSV...")
         self._export_btn.setEnabled(False)
         self._export_btn.clicked.connect(self._on_export)
+        self._import_btn = QPushButton("Import CSV...")
+        self._import_btn.setToolTip(
+            "Open a list saved with Export CSV... Every file is looked up on disk "
+            "again: missing or changed files are left out, and the groups come back "
+            "NOT verified - run Verify by content before anything can be trashed."
+        )
+        self._import_btn.clicked.connect(self._on_import)
         self._trash_btn = QPushButton("Move selected to Trash...")
         self._trash_btn.setEnabled(False)
         self._trash_btn.clicked.connect(self._on_trash)
@@ -687,6 +746,7 @@ class MainWindow(QMainWindow):
         action_layout.addWidget(self._scan_btn)
         action_layout.addWidget(self._verify_btn)
         action_layout.addWidget(self._export_btn)
+        action_layout.addWidget(self._import_btn)
         action_layout.addWidget(self._trash_btn)
         action_layout.addWidget(self._select_btn)
         action_layout.addWidget(self._undo_btn)
@@ -933,6 +993,57 @@ class MainWindow(QMainWindow):
     def _keep_folders(self) -> list[str]:
         return [self._keep_list.item(i).text() for i in range(self._keep_list.count())]
 
+    def _folder_rules(self) -> list[tuple[str, str]]:
+        """The folder rules as [(mode, pattern)], in list order."""
+        return [self._rules_list.item(i).data(Qt.UserRole)
+                for i in range(self._rules_list.count())]
+
+    def _add_rule_item(self, mode: str, pattern: str) -> None:
+        """Add a rule row, replacing an existing rule for the same name."""
+        folded = folder_rules.normalise(pattern)
+        for i in reversed(range(self._rules_list.count())):
+            if folder_rules.normalise(self._rules_list.item(i).data(Qt.UserRole)[1]) == folded:
+                self._rules_list.takeItem(i)
+        item = QListWidgetItem()
+        item.setData(Qt.UserRole, (mode, pattern))
+        self._rules_list.addItem(item)
+
+    def _refresh_rule_labels(self) -> None:
+        """Show each rule with how many result groups it touches."""
+        rules = self._folder_rules()
+        counts = {}
+        if self._groups and rules:
+            counts = folder_rules.FolderRules(rules, roots=self._scan_roots).count_groups(self._groups)
+        for i, (mode, pattern) in enumerate(rules):
+            text = f"{folder_rules.MODE_LABELS[mode]}: {pattern}"
+            if self._groups:
+                n = counts.get((mode, pattern), 0)
+                text += f"   (decides {n} group{'' if n == 1 else 's'} in these results)"
+            self._rules_list.item(i).setText(text)
+
+    def _on_add_rule(self) -> None:
+        """Add the typed folder name as a rule."""
+        if self._is_busy():
+            return
+        pattern = self._rule_name.text().strip()
+        problem = folder_rules.check_pattern(pattern)
+        if problem:
+            QMessageBox.information(self, "Folder rules", problem)
+            return
+        self._add_rule_item(self._rule_mode.currentData(), pattern)
+        self._rule_name.clear()
+        self._refresh_rule_labels()
+        self._refresh_protection()
+
+    def _on_remove_rule(self) -> None:
+        """Remove the selected folder rules."""
+        if self._is_busy():
+            return
+        for item in self._rules_list.selectedItems():
+            self._rules_list.takeItem(self._rules_list.row(item))
+        self._refresh_rule_labels()
+        self._refresh_protection()
+
     def _build_protection(self, roots=None) -> cleanup.Protection:
         """Protection rules from the current keep folders / project option.
 
@@ -945,6 +1056,10 @@ class MainWindow(QMainWindow):
             protect_projects=self._protect_projects.isChecked(),
             safe_files=self._safe_files,
             safe_dirs=self._safe_dirs,
+            folder_rules=folder_rules.FolderRules(
+                self._folder_rules(),
+                roots=self._scan_roots if roots is None else roots,
+            ),
         )
 
     def _refresh_protection(self) -> None:
@@ -972,6 +1087,21 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self, "Folder missing", f"Folder no longer exists: {folder}"
                 )
+                return
+
+        if self._imported_from and self._groups:
+            state = "verified" if self._verified else "not verified yet"
+            reply = QMessageBox.question(
+                self,
+                "Replace the imported list?",
+                f"The results shown came from {self._imported_from} ({state}).\n\n"
+                "Scan looks through the folders in the list at the top again and "
+                "REPLACES these results. To check the imported files themselves, "
+                "use Verify by content instead.\n\nScan anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
                 return
 
         roots = [
@@ -1013,6 +1143,7 @@ class MainWindow(QMainWindow):
 
         self._scan_roots = list(roots)
         self._groups = []
+        self._imported_from = ""
         self._verify_done = False
         self._verified = False
         self._cancel_requested = False
@@ -1119,7 +1250,8 @@ class MainWindow(QMainWindow):
         """
         for w in (
             self._scan_btn, self._add_btn, self._net_btn, self._remove_btn,
-            self._keep_add_btn, self._keep_remove_btn,
+            self._import_btn, self._keep_add_btn, self._keep_remove_btn,
+            self._rule_add_btn, self._rule_remove_btn,
             self._mode_exact, self._mode_similar, self._mode_content,
             self._case_sensitive, self._include_empty, self._skip_hidden,
             self._select_btn,
@@ -1255,6 +1387,12 @@ class MainWindow(QMainWindow):
                             child.setToolTip(col, f"{full}\nProtected - cannot be trashed ({why})")
                     else:
                         child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
+                        spare = protection.folder_rules.match(full, folder_rules.SPARE)
+                        if spare:
+                            for col in range(4):
+                                child.setToolTip(
+                                    col, f'{full}\nIn a folder named "{spare}" '
+                                    "(Prefer to remove): Select... keeps another copy")
                         is_checked = bool(checked) and full in checked
                         child.setCheckState(0, Qt.Checked if is_checked else Qt.Unchecked)
                     child.setData(0, Qt.UserRole, f["folder"])
@@ -1272,6 +1410,7 @@ class MainWindow(QMainWindow):
         finally:
             self._tree.blockSignals(False)
             self._tree.setUpdatesEnabled(True)
+        self._refresh_rule_labels()
 
         self._schedule_thumbnails()
         self._queue_background_thumbs()
@@ -2436,6 +2575,60 @@ class MainWindow(QMainWindow):
         self._update_trash_ui()   # the job disabled the buttons; refine them
         self._status_label.setText(f"Exported {n} rows to {path}")
 
+    # --- CSV import ---
+
+    def _on_import(self) -> None:
+        """Ask for an exported CSV, then check its files on disk in the background."""
+        if self._is_busy():
+            return
+        folder = self._last_export_folder or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import CSV", folder, "CSV files (*.csv);;All files (*)"
+        )
+        if path:
+            self._import_from(path)
+
+    def _import_from(self, path: str) -> None:
+        """Start the import job for path."""
+        self._cancel_requested = False
+        self._import_job.start(lambda: ImportWorker(path), status="Importing...")
+
+    def _import_finished(self, payload) -> None:
+        """Show imported groups as unverified candidates, and say what was left out."""
+        groups, report, path = payload
+        if report["cancelled"]:
+            self._update_trash_ui()
+            self._status_label.setText("Import cancelled - the previous results are unchanged")
+            return
+        self._last_export_folder = os.path.dirname(path)
+        self._imported_from = os.path.basename(path)
+        self._scan_roots = export.common_root(groups)
+        self._groups = groups
+        self._verified = False
+        self._verify_done = False
+        self._populate(groups)
+        self._verify_btn.setEnabled(len(groups) >= 1)
+        self._export_btn.setEnabled(len(groups) > 0)
+        self._update_trash_ui()
+        left_out = len(report["missing"]) + len(report["changed"])
+        self._status_label.setText(
+            f"Imported {report['files']} files in {len(groups)} groups from "
+            f"{os.path.basename(path)} - NOT verified, run Verify by content"
+            + (f" ({left_out} left out)" if left_out else "")
+        )
+        notes = []
+        for key, what in (("missing", "no longer there"), ("changed", "changed size since the export")):
+            paths = report[key]
+            if paths:
+                shown = "\n".join(paths[:10]) + (f"\n... and {len(paths) - 10} more" if len(paths) > 10 else "")
+                notes.append(f"{len(paths)} file(s) {what}, left out:\n{shown}")
+        if report["bad_rows"]:
+            notes.append(f"{report['bad_rows']} row(s) had no group, name or folder and were skipped.")
+        if report["dropped_groups"]:
+            notes.append(f"{report['dropped_groups']} group(s) had fewer than 2 files left and were dropped.")
+        if notes:
+            QMessageBox.information(self, "Import CSV", "\n\n".join(notes))
+
     # --- settings persistence ---
 
     def _save_settings(self) -> None:
@@ -2448,6 +2641,7 @@ class MainWindow(QMainWindow):
         ]
         self._settings.setValue("folders", folders)
         self._settings.setValue("keep_folders", self._keep_folders())
+        self._settings.setValue("folder_rules", folder_rules.encode(self._folder_rules()))
         self._settings.setValue("show_thumbnails", self._show_thumbs.isChecked())
         self._settings.setValue("show_preview", self._show_preview.isChecked())
         self._settings.setValue("autoplay", self._autoplay.isChecked())
@@ -2495,6 +2689,9 @@ class MainWindow(QMainWindow):
         for folder in keep_folders:
             if os.path.isdir(folder):
                 self._keep_list.addItem(folder)
+        for mode, pattern in folder_rules.decode(self._settings.value("folder_rules", [])):
+            self._add_rule_item(mode, pattern)
+        self._refresh_rule_labels()
         for key, attr, exists in (
             ("safe_files", "_safe_files", os.path.exists),
             ("safe_dirs", "_safe_dirs", os.path.isdir),
@@ -2702,6 +2899,61 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
         assert len(rows) - 1 == expected_rows, (
             f"expected {expected_rows} data rows, got {len(rows) - 1}"
         )
+
+        # Import: the same groups come back, but NOT verified - Trash stays
+        # off until Verify by content runs again (S1).
+        before = sorted(sorted(os.path.join(f["folder"], f["name"]) for f in g["files"])
+                        for g in window._groups)
+        window._import_from(csv_path)
+        _wait_for(window, "_import_done")
+        assert window._import_done, "import did not finish within 10 s"
+        after = sorted(sorted(os.path.join(f["folder"], f["name"]) for f in g["files"])
+                       for g in window._groups)
+        assert after == before, "import did not bring back the exported groups"
+        assert not window._verified and "not verified" in window._tree.headerItem().text(0)
+        assert "NOT verified" in window._status_label.text(), window._status_label.text()
+        assert window._verify_btn.isEnabled() and window._import_btn.isEnabled()
+        window._set_selection(cleanup.auto_select(window._groups, keep="oldest"))
+        assert window._selected_paths() and not window._trash_btn.isEnabled(), (
+            "Trash must stay off for imported, unverified groups (S1)")
+        window._clear_selection()
+        window._verify_btn.click()
+        _wait_for(window, "_verify_done")
+        assert window._verified and len(window._groups) == len(before)
+
+        # Scan after an import asks first; "No" keeps the imported list.
+        asked = []
+        _real_q = QMessageBox.question
+
+        def _answer(reply):
+            def _q(*args, **kwargs):
+                asked.append(args[1])
+                return reply
+            return staticmethod(_q)
+
+        def _no_question(*args, **kwargs):
+            raise AssertionError(f"unexpected question: {args[1]}")
+
+        try:
+            QMessageBox.question = _answer(QMessageBox.No)
+            kept_groups = window._groups
+            window._scan_btn.click()
+            assert asked == ["Replace the imported list?"], asked
+            assert window._groups is kept_groups and window._verified, "No must keep the import"
+            assert not window._scan_job.running, "No must not start a scan"
+            # "Yes" scans the folder list, and the next scan no longer asks
+            QMessageBox.question = _answer(QMessageBox.Yes)
+            window._scan_done = False
+            window._scan_btn.click()
+            _wait_for(window, "_scan_done")
+            assert window._scan_done and len(asked) == 2 and window._imported_from == ""
+            QMessageBox.question = staticmethod(_no_question)
+            window._scan_done = False
+            window._scan_btn.click()
+            _wait_for(window, "_scan_done")
+            assert window._scan_done, "a scan after a scan must not ask"
+        finally:
+            QMessageBox.question = _real_q
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -2949,6 +3201,62 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     window._groups = []
     window._populate([])
 
+    # --- folder rules: typed folder name + Keep / Prefer to remove ---
+    _root = "/fake/STL Library"
+    _sorted_dir = f"{_root}/Tau/Parts"
+    _spare_dir = f"{_root}/Tau/_to sort"
+    _rg = [{"title": "a.zip", "size": 5, "files": [
+        {"name": "a.zip", "size": 5, "folder": _spare_dir, "mtime": 100.0},
+        {"name": "a.zip", "size": 5, "folder": _sorted_dir, "mtime": 900.0}]}]
+    window._scan_roots = [_root]
+    window._groups = _rg
+    window._populate(_rg)
+    _real_info = QMessageBox.information
+    _told = []
+    QMessageBox.information = staticmethod(lambda *a, **k: _told.append(a[2]))
+    try:
+        window._rule_name.setText("*")
+        window._rule_add_btn.click()
+        assert _told and window._rules_list.count() == 0, "a match-everything rule must be refused"
+    finally:
+        QMessageBox.information = _real_info
+    window._rule_mode.setCurrentIndex(window._rule_mode.findData(folder_rules.SPARE))
+    window._rule_name.setText("to_sort")
+    window._rule_add_btn.click()
+    assert window._folder_rules() == [(folder_rules.SPARE, "to_sort")]
+    assert window._rule_name.text() == "", "the box should empty after adding"
+    assert "Prefer to remove: to_sort" in window._rules_list.item(0).text()
+    assert "(decides 1 group in these results)" in window._rules_list.item(0).text()
+    window._apply_auto_select("oldest")
+    assert window._selected_paths() == {os.path.join(_spare_dir, "a.zip")}, (
+        "Prefer to remove must win over keep-oldest")
+    _spare_row = window._tree.topLevelItem(0).child(0)
+    assert "Prefer to remove" in _spare_row.toolTip(0)
+    # the same name again (other spelling) replaces the rule instead of adding one
+    window._rule_mode.setCurrentIndex(window._rule_mode.findData(folder_rules.KEEP))
+    window._rule_name.setText("_To Sort")
+    window._on_add_rule()
+    assert window._folder_rules() == [(folder_rules.KEEP, "_To Sort")]
+    _kept_row = window._tree.topLevelItem(0).child(0)
+    assert not (_kept_row.flags() & Qt.ItemIsUserCheckable), "a Keep rule must protect the row"
+    assert "Keep rule" in _kept_row.toolTip(0)
+    window._apply_auto_select("newest")
+    assert window._selected_paths() == {os.path.join(_sorted_dir, "a.zip")}
+    window._save_settings()
+    _again = MainWindow(settings=window._settings)
+    try:
+        assert _again._folder_rules() == [(folder_rules.KEEP, "_To Sort")], "rules did not persist"
+    finally:
+        _again.close()
+    window._rules_list.item(0).setSelected(True)
+    window._rule_remove_btn.click()
+    assert window._folder_rules() == []
+    assert window._tree.topLevelItem(0).child(0).flags() & Qt.ItemIsUserCheckable
+    window._save_settings()
+    window._groups = []
+    window._scan_roots = []
+    window._populate([])
+
     # --- overlapping scan folders (a folder listed twice, or inside another) never double-list files ---
     import scanner as _scanner
     _sub = [os.path.join(testdata, d) for d in sorted(os.listdir(testdata))
@@ -3116,7 +3424,7 @@ def main() -> int:
             settings = QSettings(settings_path, QSettings.IniFormat)
             # Regression: empty saved lists come back from Qt as None and must
             # not crash startup (an existing settings file triggered this).
-            for key in ("folders", "keep_folders", "safe_files", "safe_dirs"):
+            for key in ("folders", "keep_folders", "folder_rules", "safe_files", "safe_dirs"):
                 settings.setValue(key, [])
             settings.setValue("include_empty", True)
             settings.sync()

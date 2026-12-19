@@ -527,6 +527,25 @@ class ExportWorker(BaseWorker):
         self.finished.emit((n, self._path))
 
 
+class ImportWorker(CountedWorker):
+    """Reads an exported CSV back and checks every listed file on disk.
+
+    On a network share every row is a round trip, so this runs in a thread
+    with progress and Cancel like the other jobs.
+    """
+
+    def __init__(self, path):
+        super().__init__()
+        self._path = path
+
+    def _work(self) -> None:
+        """Import; finished ((groups, report, path),)."""
+        groups, report = export.import_csv(
+            self._path, progress_cb=self.report_progress, cancel_flag=self.cancel_flag
+        )
+        self.finished.emit((groups, report, self._path))
+
+
 if __name__ == "__main__":
     # testdata/ is not in the repo, so build the same tree in a temp folder.
     import tempfile
