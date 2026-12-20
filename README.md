@@ -74,6 +74,7 @@ For music, pictures, videos and 3D models, use **Find music duplicates...**, **F
 | **Similar pictures** | resized, re-saved or recompressed copies of the same picture |
 | **Similar videos** | re-encoded, resized, recompressed or watermarked copies of the same video (whole-file copies, not clips cut from a longer video) |
 | **Similar 3D models** | the same STL saved more than once — re-exported, repaired, moved, rotated or lightly edited — with mirror images (left/right parts) listed apart |
+| **Inside archives** | `.zip`, `.rar` and `.7z` files that are already unpacked somewhere, that hold the same files as another archive, or whose files are all inside a bigger archive (every match checked byte for byte) |
 
 Each review window suggests a copy to keep and marks it, but selects nothing for you: one copy of every group always stays, and everything removed goes to the Trash with Undo available. Details for each feature are in the sections below.
 
@@ -98,10 +99,10 @@ Each review window suggests a copy to keep and marks it, but selects nothing for
 Every module has a self-test, and the GUI has two integration tests:
 
     export QT_QPA_PLATFORM=offscreen     # headless-safe for the Qt modules
-    for m in util grouping matching scanner folder_rules cleanup hashing tracing damaged \
+    for m in util grouping matching scanner folder_rules cleanup hashing archives tracing damaged \
              timing export netfolders migrate make_test_data audio audiocache cache \
              poolrun fingerprint images videos models meshpreview renderer \
-             previewcache music worker thumbs compare_dialog review_base preview_panel; do
+             previewcache music worker thumbs compare_dialog review_base preview_panel archives_dialog; do
         .venv/bin/python "$m.py" || exit 1
     done
     .venv/bin/python selftest_workers.py   # worker-process model (needs the extras)
@@ -183,6 +184,17 @@ Tested on a real folder of 165 STLs (2.2 GB, 43 million triangles): the known re
 - The first scan reads every file in full, so a big library on a network share is slow (the cache makes repeat scans fast); copying the folder locally first helps.
 - Files over 200 MB are skipped.
 
+## Inside archives
+**Look inside archives...** compares what is inside `.zip`, `.rar` and `.7z` files with your loose files and with each other:
+- **Already unpacked**: every file in the archive is also on disk (names may differ).
+- **Same files**: archives holding exactly the same files, even when the archive files differ (another compression level, file order or names inside). The suggested keeper is starred; a **Prefer to remove** folder rule decides it too.
+- **Inside a bigger archive**: all of its files are also in one bigger archive.
+- **Partly the same**: pairs sharing many files. For information only, nothing can be ticked.
+
+How it works: the table of contents of each archive (names, sizes and the CRC32 checksum stored for every file) picks the candidates without unpacking anything, so it is quick even on a network share. Every candidate is then checked **byte for byte**: each file inside is unpacked in memory (never to disk) and compared by BLAKE3 hash with its copy. Only whole archives can be moved to the Trash, and just before that the app checks that every file proving their contents exist elsewhere is still there, unchanged. Password-protected archives and archives split into parts are listed under **Could not check**.
+
+`.zip` needs nothing extra. `.rar` and `.7z` need the [7-Zip](https://www.7-zip.org/) program: the portable app includes the official build; from source, install 7-Zip (`7zz`, `7z` or `7za` on your PATH). Some Linux distributions remove RAR support from their 7-Zip package; the window then says so and skips `.rar` files. Results are cached, so a second search only reads what changed.
+
 ## Feedback
 This is a beta. Bug reports and ideas are welcome as GitHub issues. If you report a wrong match, say which Strict / Normal / Loose setting you used and what the two files are. If something failed unexpectedly, attach `errors.log` from the app data folder.
 
@@ -194,3 +206,5 @@ Super Duper is free software: you can redistribute it and/or modify it under the
 Versions up to and including v0.1.9-beta were released under the MIT License.
 
 The AppImage also contains third-party software under its own licenses (GPL, LGPL and others). Each release with an AppImage includes a `-sources.tar` file with the matching source code.
+
+The AppImage includes parts of the 7-Zip program (the `7zz` command-line tool, run as a separate program), Copyright (C) Igor Pavlov. 7-Zip is licensed under the GNU LGPL, with some parts under the BSD 3-clause and 2-clause licenses and the RAR decompression code under the GNU LGPL with the unRAR license restriction: the unRAR code may not be used to develop a RAR (WinRAR) compatible archiver. The full 7-Zip license is included in the AppImage (`usr/share/doc/7-Zip/License.txt`), and the 7-Zip source code is available at [www.7-zip.org](https://www.7-zip.org/) and in the release's `-sources.tar`.

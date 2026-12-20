@@ -1,4 +1,9 @@
 #!/bin/sh
 # AppImage entry point: start the bundled app, passing any arguments on.
 HERE="$(dirname "$(readlink -f "$0")")"
+# The bundled 7-Zip (a separate program) reads .rar/.7z for "Look inside archives".
+if [ -x "$HERE/usr/bin/7zz" ]; then
+    SUPERDUPER_7ZIP="$HERE/usr/bin/7zz"
+    export SUPERDUPER_7ZIP
+fi
 exec "$HERE/usr/lib/super-duper/super-duper" "$@"

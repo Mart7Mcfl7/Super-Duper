@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the portable Super Duper app: one AppImage file with everything inside
-# (Python, Qt + the audio/video player, numpy, PyAV, mutagen, blake3). No test files.
+# (Python, Qt + the audio/video player, numpy, PyAV, mutagen, blake3, and the official
+# 7-Zip program for looking inside .rar/.7z archives). No test files.
 #
 #   packaging/build-appimage.sh          ->  dist/Super_Duper-<version>-x86_64.AppImage
 #
@@ -20,6 +21,17 @@ PYTHON="${PYTHON:-python3}"
 PYINSTALLER_VERSION="6.22.3"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage"
 APPIMAGETOOL_SHA256="46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
+
+# 7-Zip, bundled as a SEPARATE program (run with subprocess, never linked into the
+# app). The official build is used because distro builds often have RAR removed.
+# Licence (LGPL-2.1+, BSD parts, unRAR restriction): its License.txt goes into the
+# AppImage, and its source archive below must go into the release's -sources.tar.
+SEVENZIP_VERSION="26.06"
+SEVENZIP_BASE="https://github.com/ip7z/7zip/releases/download/$SEVENZIP_VERSION"
+SEVENZIP_BIN="7z2606-linux-x64.tar.xz"
+SEVENZIP_BIN_SHA256="2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e"
+SEVENZIP_SRC="7z2606-src.tar.xz"
+SEVENZIP_SRC_SHA256="a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4"
 
 VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
 OUT="$ROOT/dist/Super_Duper-$VERSION-x86_64.AppImage"
@@ -57,6 +69,26 @@ install -m 644 "$ROOT/LICENSE" "$APPDIR/LICENSE"
 install -m 644 "$PKG/super-duper.desktop" "$APPDIR/super-duper.desktop"
 install -m 644 "$PKG/super-duper.svg" "$APPDIR/super-duper.svg"
 ln -s super-duper.svg "$APPDIR/.DirIcon"
+
+say "Add 7-Zip $SEVENZIP_VERSION (official build, checksum-verified)"
+SZ="$BUILD/7zip-$SEVENZIP_VERSION"
+mkdir -p "$SZ"
+for pair in "$SEVENZIP_BIN $SEVENZIP_BIN_SHA256" "$SEVENZIP_SRC $SEVENZIP_SRC_SHA256"; do
+    set -- $pair
+    if [[ ! -f "$SZ/$1" ]]; then
+        curl -fsSL -o "$SZ/$1.part" "$SEVENZIP_BASE/$1"
+        echo "$2  $SZ/$1.part" | sha256sum -c --quiet -
+        mv "$SZ/$1.part" "$SZ/$1"
+    fi
+    echo "$2  $SZ/$1" | sha256sum -c --quiet -
+done
+tar -xJf "$SZ/$SEVENZIP_BIN" -C "$SZ" 7zzs License.txt readme.txt
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/doc/7-Zip"
+install -m 755 "$SZ/7zzs" "$APPDIR/usr/bin/7zz"          # the static build: no glibc needs
+install -m 644 "$SZ/License.txt" "$APPDIR/usr/share/doc/7-Zip/License.txt"
+install -m 644 "$SZ/readme.txt" "$APPDIR/usr/share/doc/7-Zip/readme.txt"
+"$APPDIR/usr/bin/7zz" i | grep -qE '^ .* Rar5? ' || { echo "the bundled 7-Zip cannot read RAR" >&2; exit 1; }
+
 if find "$APPDIR" -name testdata -print -quit | grep -q .; then
     echo "A testdata folder ended up in the bundle - refusing to build." >&2; exit 1
 fi
@@ -92,3 +124,6 @@ run_check --selftest-workers | tail -6
 say "Done"
 ls -lh "$OUT"
 sha256sum "$OUT"
+echo
+echo "Release reminder: the -sources.tar must include the 7-Zip source:"
+echo "  $SZ/$SEVENZIP_SRC"

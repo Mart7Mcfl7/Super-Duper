@@ -93,7 +93,7 @@ from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from videos_dialog import VideosDialog
 from worker import (
-    DamagedWorker, ExportWorker, HashWorker, ImportWorker, ImageWorker, MusicWorker, ScanWorker,
+    ArchiveWorker, DamagedWorker, ExportWorker, HashWorker, ImportWorker, ImageWorker, MusicWorker, ScanWorker,
     TraceWorker, TrashWorker, ModelWorker, UndoWorker, VideoWorker,
 )
 
@@ -451,7 +451,7 @@ class MainWindow(QMainWindow):
         )
         self._plan_trash_job = JobRunner(
             self, progress="counted", status="Moving to Trash... {done}/{total}",
-            on_finish=self._plan_trash_finished,
+            done_flag="_plan_trash_done", on_finish=self._plan_trash_finished,
             on_fail=self._trash_failed, fail_title="Trash failed",
         )
         self._trace_job = JobRunner(
@@ -484,6 +484,11 @@ class MainWindow(QMainWindow):
             on_finish=self._models_finished, on_retire=self._after_find_job,
             fail_title="3D model search failed",
         )
+        self._archives_job = JobRunner(
+            self, progress="phased", done_flag="_archives_done",
+            on_finish=self._archives_finished, on_retire=self._after_find_job,
+            fail_title="Archive search failed",
+        )
         self._undo_job = JobRunner(
             self, progress=None,
             on_finish=self._undo_finished, fail_title="Undo failed",
@@ -501,7 +506,7 @@ class MainWindow(QMainWindow):
             self._scan_job, self._verify_job, self._trash_job, self._plan_trash_job,
             self._trace_job, self._damaged_job, self._music_job, self._images_job,
             self._videos_job, self._models_job, self._undo_job, self._export_job,
-            self._import_job,
+            self._import_job, self._archives_job,
         )
         self._start_stall_watch()
         self._build_ui()
@@ -860,6 +865,16 @@ class MainWindow(QMainWindow):
         )
         self._models_btn.setEnabled(False)
         self._models_btn.clicked.connect(self._on_find_models)
+        self._archives_btn = QPushButton("Look inside archives...")
+        self._archives_btn.setToolTip(
+            "Look inside .zip, .rar and .7z files: find archives that are already unpacked "
+            "somewhere, archives holding the same files, and archives whose files are all "
+            "inside a bigger one. Every match is checked byte for byte (files are unpacked "
+            "in memory, never to disk). Only whole archives can be moved to the Trash. "
+            ".rar and .7z need the 7-Zip program (included in the portable app)."
+        )
+        self._archives_btn.setEnabled(False)
+        self._archives_btn.clicked.connect(self._on_find_archives)
         self._safe_whole_folders = QCheckBox("Safe-list whole folders for 'possibly used' files")
         self._safe_whole_folders.setChecked(True)
         self._safe_whole_folders.setToolTip(
@@ -880,6 +895,7 @@ class MainWindow(QMainWindow):
         trace_layout.addWidget(self._videos_btn)
         trace_layout.addWidget(self._videos_sens)
         trace_layout.addWidget(self._models_btn)
+        trace_layout.addWidget(self._archives_btn)
         trace_layout.addWidget(self._safe_whole_folders)
         trace_layout.addStretch()
         layout.addWidget(trace_row)
@@ -1257,7 +1273,7 @@ class MainWindow(QMainWindow):
             self._select_btn,
             self._trace_btn, self._safe_delete_btn, self._safe_add_btn,
             self._safe_list_btn, self._damaged_btn, self._music_btn,
-            self._images_btn, self._videos_btn, self._models_btn,
+            self._images_btn, self._videos_btn, self._models_btn, self._archives_btn,
             self._trash_btn,
         ):
             w.setEnabled(not busy)
@@ -1506,6 +1522,7 @@ class MainWindow(QMainWindow):
         self._images_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._videos_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._models_btn.setEnabled(idle and self._folder_list.count() > 0)
+        self._archives_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._safe_list_btn.setText(
             f"Safe list ({len(self._safe_files) + len(self._safe_dirs)})..."
         )
@@ -1912,6 +1929,66 @@ class MainWindow(QMainWindow):
                 "models",
             )
 
+    # --- inside archives ---
+
+    def _on_find_archives(self) -> None:
+        """Look inside the archives in the scan folders."""
+        if self._is_busy():
+            return
+        roots = [self._folder_list.item(i).text() for i in range(self._folder_list.count())]
+        if not roots:
+            return
+        for folder in roots:
+            if not os.path.isdir(folder):
+                QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
+                return
+        self._archives_roots = roots
+        cache_path = os.path.join(os.path.dirname(self._log_path), "archives-cache.sqlite")
+        self._archives_job.start(
+            lambda: ArchiveWorker(
+                roots, cache_path, self._skip_hidden.isChecked(), self._protect_projects.isChecked(),
+            ),
+            status="Looking inside archives... scanning folders",
+        )
+
+    def _archives_finished(self, payload) -> None:
+        import archives
+        from archives_dialog import ArchivesDialog
+
+        result, cancelled = payload
+        if cancelled or result is None:
+            self._status_label.setText("Archive search cancelled")
+            return
+        if not result["archives"]:
+            self._status_label.setText("No archives found")
+            QMessageBox.information(self, "Inside archives",
+                                    "No .zip, .rar or .7z files were found in these folders.")
+            return
+        found = len(result["extracted"]) + len(result["same"]) + len(result["inside"])
+        self._status_label.setText(
+            f"{result['archives']} archives found, {result['checked']} checked, "
+            f"{found} can be removed; review them")
+        rules = self._build_protection(self._archives_roots).folder_rules
+        dialog = ArchivesDialog(result, self, prefer_remove=lambda p: bool(rules and rules.is_spare(p)))
+        self._archives_dialog = dialog           # the selftest drives it from here
+        if dialog.exec() == QDialog.Accepted:
+            selected = dialog.selected_paths()
+            stale = archives.stale_files(dialog.groups, selected)
+            if stale:
+                QMessageBox.warning(
+                    self, "Files changed since the search",
+                    "Some files that prove these archives' contents exist elsewhere are gone "
+                    "or changed, so nothing was moved. Run Look inside archives... again.\n\n"
+                    + "\n".join(stale[:10]) + (f"\n... and {len(stale) - 10} more" if len(stale) > 10 else ""),
+                )
+                return
+            self._run_trash_plan(
+                dialog.groups, selected, self._archives_roots,
+                "Move archives to Trash", "archives",
+                "Every file in them was checked byte for byte against a copy that stays. ",
+                "archives",
+            )
+
     # --- similar videos ---
 
     def _on_find_videos(self) -> None:
@@ -2129,6 +2206,24 @@ class MainWindow(QMainWindow):
         keep_oldest = menu.addAction("Select duplicates, keep oldest")
         keep_newest = menu.addAction("Select duplicates, keep newest")
         keep_shortest = menu.addAction("Select duplicates, keep shortest path")
+        menu.addSeparator()
+        spares = menu.addAction("Select only copies in 'Prefer to remove' folders")
+
+        def refresh_spares() -> None:
+            # The Select... button keeps ONE menu for the app's lifetime (built before
+            # the saved rules load), so the rule check runs every time it opens.
+            has_rule = any(m == folder_rules.SPARE for m, _ in self._folder_rules())
+            spares.setEnabled(has_rule)
+            spares.setToolTip(
+                "Ticks only the copies inside folders a 'Prefer to remove' rule names, and only "
+                "where a copy outside them stays. Nothing else in any group is ticked."
+                if has_rule else "Add a 'Prefer to remove' folder rule first.")
+
+        refresh_spares()
+        menu.aboutToShow.connect(refresh_spares)
+        menu.setToolTipsVisible(True)
+        spares.triggered.connect(self._select_spares)
+        menu.addSeparator()
         clear = menu.addAction("Clear selection")
         keep_oldest.triggered.connect(lambda: self._apply_auto_select("oldest"))
         keep_newest.triggered.connect(lambda: self._apply_auto_select("newest"))
@@ -2145,6 +2240,19 @@ class MainWindow(QMainWindow):
                 self._groups, keep=keep, protection=self._build_protection()
             )
         )
+
+    def _select_spares(self) -> None:
+        """Tick only the copies a 'Prefer to remove' folder rule names."""
+        if self._is_busy():
+            return
+        chosen = cleanup.select_spares(self._groups, protection=self._build_protection())
+        self._set_selection(chosen)
+        groups = sum(1 for g in self._groups
+                     if any(os.path.join(f["folder"], f["name"]) in chosen for f in g["files"]))
+        self._status_label.setText(
+            f"Selected {len(chosen)} cop{'y' if len(chosen) == 1 else 'ies'} in 'Prefer to remove' "
+            f"folders, in {groups} group{'' if groups == 1 else 's'}; "
+            "every other copy is untouched")
 
     def _clear_selection(self) -> None:
         """Uncheck every file row."""
@@ -3230,6 +3338,19 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     window._apply_auto_select("oldest")
     assert window._selected_paths() == {os.path.join(_spare_dir, "a.zip")}, (
         "Prefer to remove must win over keep-oldest")
+    _menu = window._make_select_menu()
+    _spare_act = next(a for a in _menu.actions() if "Prefer to remove" in a.text())
+    assert _spare_act.isEnabled()
+    # the Select... button's own menu was built at startup, before any rule existed:
+    # opening it must re-check the rules
+    _btn_act = next(a for a in window._select_btn.menu().actions() if "Prefer to remove" in a.text())
+    window._select_btn.menu().aboutToShow.emit()
+    assert _btn_act.isEnabled(), "Select... button menu did not notice the new rule"
+    window._clear_selection()
+    _spare_act.trigger()
+    assert window._selected_paths() == {os.path.join(_spare_dir, "a.zip")}
+    assert "1 copy" in window._status_label.text() and "in 1 group;" in window._status_label.text(), (
+        window._status_label.text())
     _spare_row = window._tree.topLevelItem(0).child(0)
     assert "Prefer to remove" in _spare_row.toolTip(0)
     # the same name again (other spelling) replaces the rule instead of adding one
@@ -3251,6 +3372,8 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     window._rules_list.item(0).setSelected(True)
     window._rule_remove_btn.click()
     assert window._folder_rules() == []
+    assert not next(a for a in window._make_select_menu().actions()
+                    if "Prefer to remove" in a.text()).isEnabled(), "no rule: option off"
     assert window._tree.topLevelItem(0).child(0).flags() & Qt.ItemIsUserCheckable
     window._save_settings()
     window._groups = []
@@ -3371,6 +3494,86 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     window._safe_files = set()
     window._groups = []
     window._populate([])
+
+    _selftest_archives(window)
+
+
+def _selftest_archives(window: MainWindow) -> None:
+    """Look inside archives: search, review (Select suggested), trash, stale check."""
+    import zipfile
+
+    import archives_dialog
+
+    import archives
+
+    if os.environ.get(archives.ENV_TOOL):
+        # The portable app sets this: its bundled 7-Zip must read RAR and 7z.
+        tool = archives.find_7zip(refresh=True)
+        assert tool and tool.reads("rar") and tool.reads("7z"), (
+            f"bundled 7-Zip missing or without RAR: {tool}")
+    tmp = tempfile.mkdtemp()
+    real_exec = archives_dialog.ArchivesDialog.exec
+    real_q, real_warn = QMessageBox.question, QMessageBox.warning
+    warnings = []
+    try:
+        lib = os.path.join(tmp, "Library")
+        trash = os.path.join(tmp, "trash")
+        os.makedirs(trash)
+        a, b = os.urandom(9000), os.urandom(7000)
+        for rel, data in (("Parts/a.stl", a), ("Parts/b.stl", b)):
+            os.makedirs(os.path.join(lib, os.path.dirname(rel)), exist_ok=True)
+            open(os.path.join(lib, rel), "wb").write(data)
+        os.makedirs(os.path.join(lib, "_to sort"))
+        pack = os.path.join(lib, "_to sort", "pack.zip")
+        with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("x/a.stl", a)
+            zf.writestr("x/b.stl", b)
+
+        def fake_trash(path):
+            dest = os.path.join(trash, os.path.basename(path))
+            shutil.move(path, dest)
+            return dest
+
+        window._trash_fn = fake_trash
+        window._log_path = os.path.join(tmp, "trash-log.txt")
+        window._folder_list.clear()
+        window._folder_list.addItem(lib)
+        QMessageBox.question = staticmethod(lambda *a_, **k: QMessageBox.Yes)
+        QMessageBox.warning = staticmethod(lambda *a_, **k: warnings.append(a_[1]))
+
+        # 1. a cover file changes while the review window is open -> nothing moves
+        def exec_touching(self):
+            self._select_non_keepers()
+            os.utime(os.path.join(lib, "Parts", "b.stl"), (5, 5))
+            return QDialog.Accepted
+
+        archives_dialog.ArchivesDialog.exec = exec_touching
+        window._on_find_archives()
+        _wait_for(window, "_archives_done", 60000)
+        assert window._archives_done, "archive search did not finish"
+        assert window._archives_dialog.selected_paths() == {pack}
+        assert warnings == ["Files changed since the search"], warnings
+        assert os.path.exists(pack), "a stale proof must stop the trash"
+
+        # 2. search again (b.stl's new time is picked up): Select suggested -> Trash
+        def exec_accept(self):
+            self._select_non_keepers()
+            return QDialog.Accepted
+
+        archives_dialog.ArchivesDialog.exec = exec_accept
+        window._plan_trash_done = False
+        window._on_find_archives()
+        _wait_for(window, "_archives_done", 60000)
+        _wait_for(window, "_plan_trash_done", 60000)
+        assert window._plan_trash_done, "archive trash did not finish"
+        assert not os.path.exists(pack) and os.path.exists(os.path.join(trash, "pack.zip"))
+        assert os.path.exists(os.path.join(lib, "Parts", "a.stl")), "loose copies stay"
+        assert "Moved 1 archives" in window._status_label.text(), window._status_label.text()
+        assert len(warnings) == 1, warnings
+    finally:
+        archives_dialog.ArchivesDialog.exec = real_exec
+        QMessageBox.question, QMessageBox.warning = real_q, real_warn
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _install_crash_handler() -> None:

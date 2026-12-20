@@ -490,6 +490,37 @@ class ModelWorker(PhasedWorker):
         self.finished.emit((result or {"files": [], "edges": []}, self.cancel_flag.is_set()))
 
 
+class ArchiveWorker(PhasedWorker):
+    """Scans folders and looks inside .zip/.rar/.7z archives (see archives.py)."""
+
+    def __init__(self, roots, cache_path, skip_hidden=True, skip_projects=True):
+        super().__init__()
+        self._roots = list(roots)
+        self._cache_path = cache_path
+        self._skip_hidden = skip_hidden
+        self._skip_projects = skip_projects
+
+    def _work(self) -> None:
+        """Scan, compare the archives; finished ((result, cancelled),)."""
+        import archives
+
+        self.report_progress("Scanning folders", 0, 1)
+        entries, _ = scan(
+            self._roots,
+            exclude_dirs_for(self._roots, self._skip_hidden),
+            cancel_flag=self.cancel_flag,
+            skip_hidden=self._skip_hidden,
+            skip_projects=self._skip_projects,
+        )
+        result = None
+        if not self.cancel_flag.is_set():
+            result = archives.find_archive_matches(
+                entries, cache_path=self._cache_path,
+                progress_cb=self.report_progress, cancel_flag=self.cancel_flag,
+            )
+        self.finished.emit((result, self.cancel_flag.is_set()))
+
+
 class UndoWorker(BaseWorker):
     """Restores the most recent Trash batch (cleanup.undo_last) in a thread.
 

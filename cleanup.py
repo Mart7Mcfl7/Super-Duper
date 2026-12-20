@@ -217,6 +217,39 @@ def auto_select(groups, keep="oldest", protection=None, rules=None):
     return selected
 
 
+def select_spares(groups, protection=None, rules=None):
+    """Tick ONLY the copies inside "Prefer to remove" folders.
+
+    Per group: when at least one copy is OUTSIDE such folders, every copy
+    inside them is selected and every copy outside stays (even several of
+    them - filing a file twice on purpose is the user's business, not the
+    rule's). Groups where every copy (or no copy) is inside are left alone,
+    as are groups with a protected copy for a reason other than a keep folder
+    or Keep rule, and protected copies themselves are never selected.
+    Empty files are never selected. rules defaults to protection.folder_rules.
+    """
+    if rules is None and protection is not None:
+        rules = getattr(protection, "folder_rules", None)
+    if not rules or not rules.has(folder_rules.SPARE):
+        return set()
+    selected = set()
+    for group in groups:
+        files = group.get("files") or []
+        if len(files) < 2 or all(f["size"] == 0 for f in files):
+            continue
+        paths = [os.path.join(f["folder"], f["name"]) for f in files]
+        spares = {p for p in paths if rules.is_spare(p)}
+        if not spares or len(spares) == len(paths):
+            continue
+        if protection is not None:
+            protected = {p for p in paths if protection.reason(p)}
+            if protected - {p for p in protected if protection.in_keep_folder(p)}:
+                continue      # "do not touch" (database, system, project) wins
+            spares -= protected
+        selected.update(spares)
+    return selected
+
+
 def plan_trash(groups, selected_paths, protection=None):
     """Build a trash plan from the given selection.
 
@@ -901,6 +934,20 @@ if __name__ == "__main__":
         assert prot_kr.reason(os.path.join(td, "Tau", "Painted stuff", "a.txt")) is None
         gk = grp("gk", [(kept, 9.0), (sorted_, 1.0), (spare_a, 2.0)])
         assert auto_select([gk], protection=prot_kr) == {sorted_, spare_a}
+        # select_spares: only copies inside "Prefer to remove" folders, never
+        # a filed copy (not even a second filed copy), never a whole group
+        sorted2 = os.path.join(td, "Tau", "Elites", "a.txt")
+        g2s = grp("g2s", [(spare_a, 1.0), (sorted_, 9.0), (sorted2, 5.0)])
+        assert select_spares([g2s], protection=prot_fr) == {spare_a}
+        assert select_spares([gs], rules=fr) == {spare_a, spare_b}
+        assert select_spares([g_all], protection=prot_fr) == set(), "every copy inside: no say"
+        assert select_spares([g5], protection=prot_fr) == set(), "no copy inside: no say"
+        assert select_spares([gs]) == set(), "no rules, nothing"
+        gdb2 = grp("gdb2", [(os.path.join(td, "Tau", "_to sort", "x.db"), 1.0),
+                            (os.path.join(td, "Tau", "Parts", "x.db"), 2.0)])
+        assert select_spares([gdb2], protection=prot_fr) == set(), "protected files stay"
+        gk2 = grp("gk2", [(kept, 9.0), (spare_a, 2.0)])
+        assert select_spares([gk2], protection=prot_kr) == {spare_a}, "a Keep-rule copy may stay"
         # a copy in a folder matched by BOTH kinds of rule is kept
         both = os.path.join(td, "Tau", "_to sort", "Painted", "a.txt")
         assert prot_kr.reason(both) and not kr.is_spare(both)
