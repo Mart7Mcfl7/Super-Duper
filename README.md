@@ -76,6 +76,7 @@ For music, pictures, videos and 3D models, use **Find music duplicates...**, **F
 | **Similar videos** | re-encoded, resized, recompressed or watermarked copies of the same video (whole-file copies, not clips cut from a longer video) |
 | **Similar 3D models** | the same STL saved more than once — re-exported, repaired, moved, rotated or lightly edited — with mirror images (left/right parts) listed apart |
 | **Inside archives** | `.zip`, `.rar` and `.7z` files that are already unpacked somewhere, that hold the same files as another archive, or whose files are all inside a bigger archive (every match checked byte for byte) |
+| **Duplicate folders** | whole folders whose every file also exists somewhere else (the same pack downloaded twice, a pack inside a bigger one), moved to the Trash in one go |
 
 Each review window suggests a copy to keep and marks it, but selects nothing for you: one copy of every group always stays, and everything removed goes to the Trash with Undo available. Details for each feature are in the sections below.
 
@@ -197,6 +198,13 @@ Tested on a real folder of 165 STLs (2.2 GB, 43 million triangles): the known re
 How it works: the table of contents of each archive (names, sizes and the CRC32 checksum stored for every file) picks the candidates without unpacking anything, so it is quick even on a network share. Every candidate is then checked **byte for byte**: each file inside is unpacked in memory (never to disk) and compared by BLAKE3 hash with its copy. Only whole archives can be moved to the Trash, and just before that the app checks that every file proving their contents exist elsewhere is still there, unchanged. Password-protected archives and archives split into parts are listed under **Could not check**.
 
 `.zip` needs nothing extra. `.rar` and `.7z` need the [7-Zip](https://www.7-zip.org/) program: the portable app includes the official build; from source, install 7-Zip (`7zz`, `7z` or `7za` on your PATH). Some Linux distributions remove RAR support from their 7-Zip package; the window then says so and skips `.rar` files. Results are cached, so a second search only reads what changed.
+
+## Duplicate folders
+After **Verify**, **Find duplicate folders...** looks for whole folders whose every file has a byte-for-byte copy outside them: the same pack downloaded twice, a small pack that is wholly inside a bigger one, or a folder of merged files next to the per-model folders. It uses the verified results and lists those folders again on disk, so a file that is in no duplicate group (a file of its own, an empty file, a link) counts too:
+- **Complete copies**: every file in the folder, subfolders included, is also somewhere else. The rows under each folder say where the copies are. These can be ticked.
+- **Partly shared - keep both**: the folder shares files with another folder but also holds files of its own, listed under it. For information only, nothing can be ticked.
+
+Two folders holding the same files can never both be ticked: the window refuses any selection that would take the last copy of a file with it. **Select suggested** ticks the biggest folders first; of two folders with the same files, the one in a **Prefer to remove** folder rule goes, else the one with the longer path. The files go to the Trash (the usual checks run: nothing changed since Verify, one copy of every group stays), the folders left empty are then removed, and **Undo** brings the files back with their folders. A file added to a folder after the search is never moved, so that folder simply stays.
 
 ## Feedback
 This is a beta. Bug reports and ideas are welcome as GitHub issues. If you report a wrong match, say which Strict / Normal / Loose setting you used and what the two files are. If something failed unexpectedly, attach `errors.log` from the app data folder.

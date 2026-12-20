@@ -538,6 +538,26 @@ class ArchiveWorker(PhasedWorker):
         self.finished.emit((result, self.cancel_flag.is_set()))
 
 
+class FolderDupesWorker(PhasedWorker):
+    """Finds whole folders that are duplicates (see folder_dupes.py). Reads the
+    verified groups and lists the candidate folders on disk; hashes nothing."""
+
+    def __init__(self, groups, roots):
+        super().__init__()
+        self._groups = groups
+        self._roots = list(roots)
+
+    def _work(self) -> None:
+        """Compare the folders; finished ((result, cancelled),)."""
+        import folder_dupes
+
+        result = folder_dupes.find_folder_matches(
+            self._groups, self._roots,
+            progress_cb=self.report_progress, cancel_flag=self.cancel_flag,
+        )
+        self.finished.emit((result, self.cancel_flag.is_set()))
+
+
 class UndoWorker(BaseWorker):
     """Restores the most recent Trash batch (cleanup.undo_last) in a thread.
 

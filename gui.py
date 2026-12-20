@@ -93,7 +93,7 @@ from preview_panel import PreviewPanel
 from trace_dialog import SafeListDialog, TraceResultsDialog
 from videos_dialog import VideosDialog
 from worker import (
-    ArchiveWorker, DamagedWorker, ExportWorker, HashWorker, ImportWorker, ImageWorker, MusicWorker, ScanWorker,
+    ArchiveWorker, DamagedWorker, ExportWorker, FolderDupesWorker, HashWorker, ImportWorker, ImageWorker, MusicWorker, ScanWorker,
     TraceWorker, TrashWorker, ModelWorker, UndoWorker, VideoWorker,
 )
 
@@ -499,6 +499,11 @@ class MainWindow(QMainWindow):
             on_finish=self._archives_finished, on_retire=self._after_find_job,
             fail_title="Archive search failed",
         )
+        self._folders_job = JobRunner(
+            self, progress="phased", done_flag="_folders_done",
+            on_finish=self._folders_finished, on_retire=self._after_find_job,
+            fail_title="Duplicate folder search failed",
+        )
         self._undo_job = JobRunner(
             self, progress=None,
             on_finish=self._undo_finished, fail_title="Undo failed",
@@ -885,6 +890,16 @@ class MainWindow(QMainWindow):
         )
         self._archives_btn.setEnabled(False)
         self._archives_btn.clicked.connect(self._on_find_archives)
+        self._folders_btn = QPushButton("Find duplicate folders...")
+        self._folders_btn.setToolTip(
+            "After Verify: find whole folders whose every file also exists, byte for byte, "
+            "somewhere else (the same pack downloaded twice, a pack inside a bigger one, a "
+            "merged files/ folder). A folder holding even one file of its own is shown as "
+            "'keep both' and cannot be ticked. A whole folder goes to the Trash in one go, "
+            "and Undo brings it back."
+        )
+        self._folders_btn.setEnabled(False)
+        self._folders_btn.clicked.connect(self._on_find_folders)
         self._safe_whole_folders = QCheckBox("Safe-list whole folders for 'possibly used' files")
         self._safe_whole_folders.setChecked(True)
         self._safe_whole_folders.setToolTip(
@@ -906,6 +921,7 @@ class MainWindow(QMainWindow):
         trace_layout.addWidget(self._videos_sens)
         trace_layout.addWidget(self._models_btn)
         trace_layout.addWidget(self._archives_btn)
+        trace_layout.addWidget(self._folders_btn)
         trace_layout.addWidget(self._safe_whole_folders)
         trace_layout.addStretch()
         layout.addWidget(trace_row)
@@ -1284,7 +1300,7 @@ class MainWindow(QMainWindow):
             self._trace_btn, self._safe_delete_btn, self._safe_add_btn,
             self._safe_list_btn, self._damaged_btn, self._music_btn,
             self._images_btn, self._videos_btn, self._models_btn, self._archives_btn,
-            self._trash_btn,
+            self._folders_btn, self._trash_btn,
         ):
             w.setEnabled(not busy)
         self._verify_btn.setEnabled(False)   # the scan/verify handlers re-set it
@@ -1533,6 +1549,7 @@ class MainWindow(QMainWindow):
         self._videos_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._models_btn.setEnabled(idle and self._folder_list.count() > 0)
         self._archives_btn.setEnabled(idle and self._folder_list.count() > 0)
+        self._folders_btn.setEnabled(idle and self._verified and bool(self._groups))
         self._safe_list_btn.setText(
             f"Safe list ({len(self._safe_files) + len(self._safe_dirs)})..."
         )
@@ -1704,12 +1721,14 @@ class MainWindow(QMainWindow):
         )
 
     def _run_trash_plan(self, groups: list, selected: set, roots: list, title: str,
-                        noun: str, warning: str, done_noun: str) -> None:
+                        noun: str, warning: str, done_noun: str, after=None) -> None:
         """Plan, confirm and run a trash for `selected` files of `groups`.
 
         Applies the usual protections (keep folders, safe list, at least one
         file of every group stays), asks once, logs for Undo and reports.
+        after(result) runs once the files moved, before the report.
         """
+        self._plan_trash_after = after
         self._preview.release_media()  # never trash a file the player still holds open
         protection = self._build_protection(roots)
         plan, problems = cleanup.plan_trash(groups, selected, protection=protection)
@@ -1758,6 +1777,9 @@ class MainWindow(QMainWindow):
             f"({format_size(result['bytes_moved'])}) to Trash, "
             f"{len(skipped)} skipped, {len(failed)} failed"
         )
+        after, self._plan_trash_after = getattr(self, "_plan_trash_after", None), None
+        if after is not None:
+            label += after(result)
         if result.get("cancelled", False):
             label += " (cancelled)"
         self._undo_entries_cache = None   # the log grew: re-parse on next read
@@ -1938,6 +1960,87 @@ class MainWindow(QMainWindow):
                 "compare them first if you have not. ",
                 "models",
             )
+
+    # --- duplicate folders ---
+
+    def _on_find_folders(self) -> None:
+        """Find whole folders whose files all exist elsewhere (needs verified groups)."""
+        if self._is_busy() or not self._verified or not self._groups:
+            return
+        roots = list(self._scan_roots)
+        for folder in roots:
+            if not os.path.isdir(folder):
+                QMessageBox.warning(self, "Folder missing", f"Folder no longer exists: {folder}")
+                return
+        self._folders_roots = roots
+        groups = self._groups
+        self._folders_job.start(
+            lambda: FolderDupesWorker(groups, roots),
+            status="Finding duplicate folders... listing folders",
+        )
+
+    def _folders_finished(self, payload) -> None:
+        from folder_dupes_dialog import FolderDupesDialog
+
+        result, cancelled = payload
+        if cancelled or result is None:
+            self._status_label.setText("Duplicate folder search cancelled")
+            return
+        complete = result["complete"]
+        self._status_label.setText(
+            f"{result['checked']} folders checked, {len(complete)} are complete copies, "
+            f"{len(result['partial'])} partly shared; review them")
+        if not complete and not result["partial"]:
+            QMessageBox.information(self, "Duplicate folders",
+                                    "No folder shares its files with another folder.")
+            return
+        rules = self._build_protection(self._folders_roots).folder_rules
+        dialog = FolderDupesDialog(result, self._groups, self._folders_roots, self,
+                                   prefer_remove=lambda p: bool(rules and rules.is_spare(p)))
+        self._folders_dialog = dialog            # the selftest drives it from here
+        if dialog.exec() != QDialog.Accepted or dialog.conflicts():
+            return
+        folders = dialog.selected_folders()
+        if not folders:
+            return
+
+        def after(trash_result) -> str:
+            """Drop the moved files from the results; remove the folders left empty."""
+            import folder_dupes
+
+            self._drop_moved(trash_result.get("moved", []))
+            removed = sum(folder_dupes.remove_empty_dirs(f) for f in folders)
+            left = [f for f in folders if os.path.isdir(f)]
+            note = f"; {len(folders) - len(left)} of {len(folders)} folders gone"
+            if left:
+                note += " (the rest still hold files)"
+            return note if removed or left else ""
+
+        self._run_trash_plan(
+            self._groups, dialog.selected_paths(), self._folders_roots,
+            "Move duplicate folders to Trash", f"files in {len(folders)} folders",
+            "Every file has a byte-for-byte copy outside these folders that stays. ",
+            "files", after=after,
+        )
+
+    def _drop_moved(self, moved) -> None:
+        """Take moved files out of the results (a group needs two files left)."""
+        moved_set = set(moved)
+        if not moved_set:
+            return
+        new_groups = []
+        for g in self._groups:
+            files = [
+                f for f in g.get("files") or []
+                if os.path.join(f["folder"], f["name"]) not in moved_set
+            ]
+            if len(files) >= 2:
+                g2 = dict(g)
+                g2["files"] = files
+                new_groups.append(g2)
+        self._groups = new_groups
+        self._populate(new_groups, verified=self._verified)
+        self._export_btn.setEnabled(bool(new_groups))
 
     # --- inside archives ---
 
@@ -3521,6 +3624,86 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
             sorted(model_view.readable_extensions())
 
     _selftest_archives(window)
+    _selftest_folders(window)
+
+
+def _selftest_folders(window: MainWindow) -> None:
+    """Duplicate folders: search, Select suggested, trash, empty folder removed, Undo."""
+    import folder_dupes_dialog
+
+    tmp = tempfile.mkdtemp()
+    real_exec = folder_dupes_dialog.FolderDupesDialog.exec
+    real_q, real_warn = QMessageBox.question, QMessageBox.warning
+    warnings = []
+    saved = (window._groups, window._verified, window._scan_roots, window._trash_fn, window._log_path)
+    try:
+        lib = os.path.join(tmp, "Library")
+        trash = os.path.join(tmp, "trash")
+        os.makedirs(trash)
+        a, b, c = os.urandom(9000), os.urandom(7000), os.urandom(5000)
+        files = {"Knight/a.stl": a, "Knight/parts/b.stl": b,
+                 "_to sort/Knight/a.stl": a, "_to sort/Knight/parts/b.stl": b,
+                 "_to sort/Mixed/a.stl": a, "_to sort/Mixed/c.stl": c}
+        for rel, data in files.items():
+            os.makedirs(os.path.join(lib, os.path.dirname(rel)), exist_ok=True)
+            open(os.path.join(lib, rel), "wb").write(data)
+        groups = []
+        for data in (a, b):
+            paths = [os.path.join(lib, r) for r, d in files.items() if d == data]
+            groups.append({"title": os.path.basename(paths[0]), "size": len(data), "files": [
+                {"name": os.path.basename(p), "folder": os.path.dirname(p), "size": len(data),
+                 "mtime": os.path.getmtime(p)} for p in paths]})
+        moved = []
+
+        def fake_trash(path):
+            dest = os.path.join(trash, f"{len(moved)}-{os.path.basename(path)}")
+            shutil.move(path, dest)
+            moved.append(path)
+            return dest
+
+        window._trash_fn = fake_trash
+        window._log_path = os.path.join(tmp, "trash-log.txt")
+        window._scan_roots = [lib]
+        window._groups, window._verified = groups, True
+        window._populate(groups, verified=True)
+        window._refresh_trace_buttons()
+        assert window._folders_btn.isEnabled(), "verified results must enable the button"
+        QMessageBox.question = staticmethod(lambda *a_, **k: QMessageBox.Yes)
+        QMessageBox.warning = staticmethod(lambda *a_, **k: warnings.append(a_[1]))
+
+        def exec_accept(self):
+            self._select_suggested()
+            return QDialog.Accepted
+
+        folder_dupes_dialog.FolderDupesDialog.exec = exec_accept
+        window._folders_done = window._plan_trash_done = False
+        window._on_find_folders()
+        _wait_for(window, "_folders_done", 60000)
+        assert window._folders_done, "duplicate folder search did not finish"
+        d = window._folders_dialog
+        gone = os.path.join(lib, "_to sort", "Knight")
+        assert d.selected_folders() == [gone], d.selected_folders()
+        offered = {r["folder"] for r in d.result["complete"]}
+        assert offered == {gone, os.path.join(lib, "Knight")}, offered   # never Mixed (c.stl)
+        _wait_for(window, "_plan_trash_done", 60000)
+        assert window._plan_trash_done, "folder trash did not finish"
+        assert not os.path.exists(gone), "the emptied folder is removed"
+        assert os.path.exists(os.path.join(lib, "Knight", "parts", "b.stl")), "the other copy stays"
+        assert os.path.exists(os.path.join(lib, "_to sort", "Mixed", "a.stl")), "partly shared stays"
+        assert sorted(moved) == [os.path.join(gone, "a.stl"), os.path.join(gone, "parts", "b.stl")]
+        assert "1 of 1 folders gone" in window._status_label.text(), window._status_label.text()
+        assert [len(g["files"]) for g in window._groups] == [2], window._groups  # b.stl: one copy left
+        assert warnings == [], warnings
+        restored = cleanup.undo_last(window._log_path)
+        assert len(restored["restored"]) == 2 and os.path.exists(os.path.join(gone, "parts", "b.stl")), \
+            restored
+    finally:
+        folder_dupes_dialog.FolderDupesDialog.exec = real_exec
+        QMessageBox.question, QMessageBox.warning = real_q, real_warn
+        (window._groups, window._verified, window._scan_roots, window._trash_fn,
+         window._log_path) = saved
+        window._populate(window._groups)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _selftest_archives(window: MainWindow) -> None:

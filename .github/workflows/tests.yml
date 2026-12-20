@@ -43,7 +43,7 @@ jobs:
                    timing export netfolders migrate make_test_data audio audiocache cache \
                    poolrun fingerprint images videos models meshpreview renderer \
                    previewcache music worker thumbs compare_dialog review_base preview_panel archives_dialog \
-                   model_view; do
+                   model_view folder_dupes folder_dupes_dialog; do
             echo "== $m"
             python "$m.py" || exit 1
           done
