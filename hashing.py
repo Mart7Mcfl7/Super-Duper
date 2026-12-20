@@ -22,6 +22,29 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB
 # files above MIDDLE_MIN_SIZE (so the chunks never overlap the head or tail).
 MIDDLE_SAMPLES = 6
 MIDDLE_MIN_SIZE = 1024 * 1024
+# How often (seconds) byte progress is reported while big files are being read.
+BYTES_TICK = 0.2
+QUICK_PHASE = "Quick check"
+FULL_PHASE = "Comparing contents"
+
+
+def partial_read_size(size: int, sample: int = 65536) -> int:
+    """How many bytes partial_hash reads for a file of this size."""
+    if size <= 2 * sample:
+        return size
+    return sample * (2 + (MIDDLE_SAMPLES if size > MIDDLE_MIN_SIZE else 0))
+
+
+class _ByteCounter:
+    """Bytes read so far, added to from the hashing threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.value = 0
+
+    def add(self, n: int) -> None:
+        with self._lock:
+            self.value += n
 
 
 def partial_hash(path: str, size: int, sample: int = 65536) -> str:
@@ -58,8 +81,11 @@ def partial_hash(path: str, size: int, sample: int = 65536) -> str:
     return h.hexdigest()
 
 
-def full_hash(path: str) -> str:
-    """Hash the entire file in 1 MiB chunks. Returns the hex digest."""
+def full_hash(path: str, on_chunk: Optional[Callable[[int], None]] = None) -> str:
+    """Hash the entire file in 1 MiB chunks. Returns the hex digest.
+
+    on_chunk(n) is called after every chunk with its length (progress).
+    """
     h = blake3.blake3()
     with open(path, "rb") as f:
         while True:
@@ -67,6 +93,8 @@ def full_hash(path: str) -> str:
             if not chunk:
                 break
             h.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
     return h.hexdigest()
 
 
@@ -107,12 +135,16 @@ def _parallel_hash(
     progress_cb: Optional[Callable[[int, int, str], None]],
     total: int,
     counter_key: str,
+    tick: Optional[Callable[[int], None]] = None,
 ) -> tuple[list[tuple[FileEntry, str]], int]:
     """Hash entries in parallel; return (results, done).
 
     results is a list of (FileEntry, hexdigest) for successful hashes.
     done is the number of files processed (hashed or errored) in this call.
     Progress callbacks fire from the main thread as futures complete.
+    tick(done), if given, is also called from the main thread every
+    BYTES_TICK seconds while files are being read, and after every file,
+    so byte progress keeps moving during one long read.
     """
     results: list[tuple[FileEntry, str]] = []
     queue = deque(entries)
@@ -131,7 +163,10 @@ def _parallel_hash(
             futures[executor.submit(_safe_hash, hash_fn, entry)] = entry
 
         while futures:
-            done_futs, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+            done_futs, _ = wait(list(futures), return_when=FIRST_COMPLETED,
+                                timeout=BYTES_TICK if tick is not None else None)
+            if tick is not None:
+                tick(done + len(done_futs))
             for fut in done_futs:
                 entry = futures.pop(fut)
                 # _safe_hash already turned unreadable files into None.
@@ -166,6 +201,7 @@ def find_duplicates(
     workers: int = 4,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_flag: Optional[threading.Event] = None,
+    bytes_cb: Optional[Callable[[str, int, int, int, int], None]] = None,
 ) -> tuple[dict[str, list[FileEntry]], dict]:
     """Find exact duplicate files within size-grouped batches.
 
@@ -176,6 +212,12 @@ def find_duplicates(
     Hard-link duplicates are removed before hashing. Files are partial-hashed
     first; sub-groups with fewer than 2 files are dropped, then survivors are
     full-hashed. Returns (groups keyed by full hash hexdigest, stats).
+
+    progress_cb(done, total, path) counts FILES, per phase. bytes_cb(phase,
+    done_bytes, total_bytes, done_files, total_files) counts BYTES read
+    (QUICK_PHASE, then FULL_PHASE), including partway through a big file, so a
+    few huge files at the start no longer leave the progress near 0 %.
+    Unreadable files count as done, so both phases always end at 100 %.
     """
     stats: dict = {
         "partial_hashed": 0,
@@ -227,13 +269,24 @@ def find_duplicates(
             path_to_group[entry.path] = group_index
     total_partial = len(flat)
     survivors: list[FileEntry] = []
+    quick_cb = progress_cb
+    if bytes_cb is not None:
+        quick_total = sum(partial_read_size(e.size) for e in flat)
+        quick_done = [0, 0]   # bytes, files
+        bytes_cb(QUICK_PHASE, 0, quick_total, 0, total_partial)
+
+        def quick_cb(done, total, path, _sizes={e.path: e.size for e in flat}):
+            quick_done[0] += partial_read_size(_sizes.get(path, 0))
+            bytes_cb(QUICK_PHASE, quick_done[0], quick_total, done, total)
+            if progress_cb is not None:
+                progress_cb(done, total, path)
     results, _ = _parallel_hash(
         flat,
         lambda e: partial_hash(e.path, e.size),
         workers,
         cancel_flag,
         stats,
-        progress_cb,
+        quick_cb,
         total_partial,
         "partial_hashed",
     )
@@ -249,16 +302,53 @@ def find_duplicates(
 
     # Phase 2: full-hash the survivors; keep groups with 2+ files.
     total_full = len(survivors)
+    counter = _ByteCounter()
+    full_cb = progress_cb
+    tick = None
+    if bytes_cb is not None:
+        full_total = sum(e.size for e in survivors)
+        finished_short = [0]   # bytes NOT read from files that failed partway
+        bytes_cb(FULL_PHASE, 0, full_total, 0, total_full)
+        sizes = {e.path: e.size for e in survivors}
+        read_by_path: dict = {}
+        lock = threading.Lock()
+
+        def on_chunk_for(path):
+            def on_chunk(n):
+                counter.add(n)
+                with lock:
+                    read_by_path[path] = read_by_path.get(path, 0) + n
+            return on_chunk
+
+        def full_cb(done, total, path):
+            # a file that ended early (unreadable, shrank) still counts as done
+            with lock:
+                short = sizes.get(path, 0) - read_by_path.get(path, 0)
+            if short > 0:
+                finished_short[0] += short
+            if progress_cb is not None:
+                progress_cb(done, total, path)
+
+        def tick(done_files):
+            done_bytes = min(counter.value + finished_short[0], full_total)
+            bytes_cb(FULL_PHASE, done_bytes, full_total, min(done_files, total_full), total_full)
+
+        hash_one = lambda e: full_hash(e.path, on_chunk_for(e.path))
+    else:
+        hash_one = lambda e: full_hash(e.path)
     full_results, _ = _parallel_hash(
         survivors,
-        lambda e: full_hash(e.path),
+        hash_one,
         workers,
         cancel_flag,
         stats,
-        progress_cb,
+        full_cb,
         total_full,
         "full_hashed",
+        tick,
     )
+    if bytes_cb is not None and not _cancel_set():
+        bytes_cb(FULL_PHASE, full_total, full_total, total_full, total_full)
     by_full: dict[str, list[FileEntry]] = {}
     for entry, h in full_results:
         by_full.setdefault(h, []).append(entry)
@@ -377,5 +467,43 @@ if __name__ == "__main__":
         raise AssertionError("expected ValueError for overlapping size groups")
     except ValueError as exc:
         assert "disjoint" in str(exc), exc
+
+    # bytes_cb: byte progress per phase, monotonic, ending at exactly 100 %
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _big = os.urandom(5 * CHUNK_SIZE + 123)
+        _paths = []
+        for _i, _data in enumerate((_big, _big, b"x" * 300, b"x" * 300, b"y" * 300)):
+            _p = os.path.join(_td, f"f{_i}")
+            with open(_p, "wb") as _fh:
+                _fh.write(_data)
+            _paths.append(FileEntry(path=_p, name=f"f{_i}", size=len(_data), mtime=0.0))
+        _seen = []
+        _g, _st = find_duplicates({1: _paths[:2], 2: _paths[2:]}, bytes_cb=lambda *a: _seen.append(a))
+        assert len(_g) == 2, _g
+        _quick = [a for a in _seen if a[0] == QUICK_PHASE]
+        _full = [a for a in _seen if a[0] == FULL_PHASE]
+        assert _quick and _full and _seen.index(_full[0]) > _seen.index(_quick[-1]), "quick first"
+        assert _quick[-1][1] == _quick[-1][2] and _quick[-1][3] == _quick[-1][4] == 5, _quick[-1]
+        assert _full[-1] == (FULL_PHASE, 2 * len(_big) + 600, 2 * len(_big) + 600, 4, 4), _full[-1]
+        _vals = [a[1] for a in _full]
+        assert _vals == sorted(_vals) and all(a[1] <= a[2] for a in _seen), "bytes never go back or past 100 %"
+        # a file deleted between the quick check and the full read: still ends at 100 %
+        _victim = _paths[3].path
+        _real_full = full_hash
+
+        def _vanishing(path, on_chunk=None):
+            if path == _victim and os.path.exists(_victim):
+                os.remove(_victim)
+            return _real_full(path, on_chunk)
+
+        globals()["full_hash"] = _vanishing
+        try:
+            _seen.clear()
+            find_duplicates({3: [_paths[2], _paths[3]]}, bytes_cb=lambda *a: _seen.append(a))
+        finally:
+            globals()["full_hash"] = _real_full
+        assert _seen[-1][0] == FULL_PHASE and _seen[-1][1] == _seen[-1][2], _seen[-1]
+    print("bytes progress OK")
 
     print("\nALL SELF-TESTS PASSED")

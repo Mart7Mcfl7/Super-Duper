@@ -175,6 +175,7 @@ class JobRunner(QObject):
         self._music_job.start(lambda: MusicWorker(...), status="Looking...")
 
     progress:   "counted" (done, total, path), "phased" (phase, done, total),
+                "bytes" (phase, done_bytes, total_bytes, done_files, total_files),
                 "scan" (files_found, current_dir), or None for a job whose
                 worker has no progress signal (UndoWorker / ExportWorker).
     status:     format string for the counted/scan progress label, e.g.
@@ -265,6 +266,15 @@ class JobRunner(QObject):
             window._progress.setMaximum(max(total, 1))
             window._progress.setValue(min(done, max(total, 1)))
             window._status_label.setText(f"{phase}... {done}/{total}")
+        elif kind == "bytes":
+            phase, done, total, done_files, total_files = args
+            # The bar counts thousandths: QProgressBar holds a 32-bit int,
+            # and a library is easily more bytes than that.
+            window._progress.setMaximum(1000)
+            window._progress.setValue(int(1000 * done / total) if total else 0)
+            window._status_label.setText(
+                f"{self._status}: {phase}... {format_size(done)} of {format_size(total)} "
+                f"({done_files:,} of {total_files:,} files)")
         elif kind == "scan":
             files_found, _current_dir = args
             window._status_label.setText(self._status.format(files=files_found))
@@ -440,7 +450,7 @@ class MainWindow(QMainWindow):
             on_fail=self._scan_failed, fail_title="Scan failed",
         )
         self._verify_job = JobRunner(
-            self, progress="counted", status="Verifying... {done}/{total} files",
+            self, progress="bytes", status="Verifying",
             done_flag="_verify_done", on_finish=self._verify_finished,
             on_fail=self._verify_failed, fail_title="Verification failed",
         )
@@ -1208,8 +1218,8 @@ class MainWindow(QMainWindow):
         total = sum(len(g["files"]) for g in self._groups)
         self._verify_job.start(
             lambda: HashWorker(self._groups),
-            status=f"Verifying... 0/{total} files",
-            total=total,
+            status=f"Verifying {total:,} files...",
+            total=1000,   # the bar counts thousandths of the bytes (see JobRunner)
         )
 
     def _verify_finished(self, payload) -> None:
@@ -2960,6 +2970,14 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     assert "verified identical" in window._tree.headerItem().text(0)
     assert "verified identical" in window._tree.topLevelItem(0).text(0)
     assert "2 of 3 candidate groups" in window._status_label.text()
+    # Byte progress: huge byte counts (a Qt int is 32-bit) and the file count beside them
+    window._verify_job._on_progress("Comparing contents", 15_200_000_000, 20_600_000_000, 97, 2796)
+    assert window._progress.maximum() == 1000 and window._progress.value() == 737, window._progress.value()
+    _lbl = window._status_label.text()
+    assert "Comparing contents" in _lbl and "GB of" in _lbl and "(97 of 2,796 files)" in _lbl, _lbl
+    window._verify_job._on_progress("Quick check", 0, 0, 0, 0)
+    assert window._progress.value() == 0
+    window._status_label.setText("2 of 3 candidate groups")
     assert window._scan_btn.isEnabled(), "Scan should be enabled after verify"
     assert not window._cancel_btn.isEnabled(), "Cancel should be disabled after verify"
     assert not window._verify_btn.isEnabled(), "Verify should be disabled after verify"

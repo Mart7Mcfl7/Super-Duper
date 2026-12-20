@@ -87,7 +87,7 @@ def build_groups(entries, mode, case_sensitive, include_empty) -> list[dict]:
     return groups
 
 
-def verify_groups(groups, workers=4, progress_cb=None, cancel_flag=None):
+def verify_groups(groups, workers=4, progress_cb=None, cancel_flag=None, bytes_cb=None):
     """Verify display groups by re-hashing their files.
 
     Takes display groups ({"title", "size", "files": [{"name", "size", "folder",
@@ -95,7 +95,8 @@ def verify_groups(groups, workers=4, progress_cb=None, cancel_flag=None):
     over one batch per input group (groups with fewer than 2 files are skipped).
     Returns (new_groups, stats): display dicts (title = first file's name,
     size = that group's file size, files via _file_dict) sorted by size
-    descending, and the stats dict from find_duplicates.
+    descending, and the stats dict from find_duplicates. bytes_cb is passed on
+    (byte progress, see hashing.find_duplicates).
     """
     size_groups: dict = {}
     for i, group in enumerate(groups):
@@ -117,6 +118,7 @@ def verify_groups(groups, workers=4, progress_cb=None, cancel_flag=None):
         workers=workers,
         progress_cb=progress_cb,
         cancel_flag=cancel_flag,
+        bytes_cb=bytes_cb,
     )
 
     new_groups = []
@@ -223,19 +225,34 @@ class PhasedWorker(BaseWorker):
         self.emit_throttled(force, lambda: self.progress.emit(phase, done, total))
 
 
-class HashWorker(CountedWorker):
-    """Verifies display groups in a worker thread and emits progress/finished/failed."""
+class HashWorker(BaseWorker):
+    """Verifies display groups in a worker thread and emits progress/finished/failed.
+
+    Progress is in BYTES (phase, done_bytes, total_bytes, done_files,
+    total_files): with the biggest files first, a file count sat near 0 %
+    while most of the data had already been read. The byte values ride as
+    Python objects because a Qt int is 32-bit (20 GB would overflow).
+    """
+
+    progress = Signal(str, object, object, int, int)
 
     def __init__(self, groups):
         super().__init__()
         self._groups = groups
 
+    def report_bytes(self, phase, done, total, done_files, total_files) -> None:
+        """Throttled; a phase's first and last update always go out."""
+        self.emit_throttled(
+            done == 0 or done >= total,
+            lambda: self.progress.emit(phase, done, total, done_files, total_files),
+        )
+
     def _work(self) -> None:
         """Verify the groups and emit finished ((groups, stats, cancelled),)."""
         groups, stats = verify_groups(
             self._groups,
-            progress_cb=self.report_progress,
             cancel_flag=self.cancel_flag,
+            bytes_cb=self.report_bytes,
         )
         self.finished.emit((groups, stats, self.cancel_flag.is_set()))
 
