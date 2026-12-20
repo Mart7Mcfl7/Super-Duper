@@ -11,6 +11,11 @@ Writes <folder>/f3d/:
     sources/           the source archives, as downloaded from upstream
 and refreshes the f3d/ lines of <folder>/SHA256SUMS (and adds an f3d/ line to README.txt).
 
+It also copies README.txt and LICENSES/ to packaging/f3d-licenses/ in the repository
+(with a VERSION file): the AppImage build installs that copy as usr/share/doc/f3d/, so
+the notices travel with the app without downloading the sources on every build. Commit
+the copy after running this script.
+
 What is in the pip wheel, and how it was built (checked for f3d 4.0.1):
 the wheel is made by f3d-superbuild's release workflow (cibuildwheel) at tag v4.0.1,
 with common-superbuild as a submodule and VTK at the commit named in f3d's own
@@ -279,7 +284,8 @@ def main() -> int:
         "",
         "The wheel was built by f3d-superbuild v4.0.1 (release workflow, cibuildwheel) with",
         f"common-superbuild {SUPERBUILD_COMMIT[:7]} and VTK commit {VTK_COMMIT[:10]}; both recipes are in",
-        "sources/, with the patches they apply. Versions match the version strings in the",
+        "sources/, with the patches they apply. (In the AppImage, sources/ means the f3d/ folder",
+        "of the release's -sources.tar.) Versions match the version strings in the",
         "wheel's binaries. FFmpeg (LGPL), OpenH264, HDF5, NetCDF and libtiff are separate",
         "shared libraries in the app; the others are linked into libf3d.so.",
         "",
@@ -296,6 +302,14 @@ def main() -> int:
         lines.append(f"{'':<{width}}  {'':<11} {what}; sources/{filename}")
     with open(os.path.join(root, "README.txt"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
+
+    # the copy in the repository, installed into the AppImage by build-appimage.sh
+    repo_copy = os.path.join(repo, "packaging", "f3d-licenses")
+    shutil.rmtree(repo_copy, ignore_errors=True)
+    shutil.copytree(lic_dir, os.path.join(repo_copy, "LICENSES"))
+    shutil.copy(os.path.join(root, "README.txt"), os.path.join(repo_copy, "README.txt"))
+    with open(os.path.join(repo_copy, "VERSION"), "w") as fh:
+        fh.write(F3D_VERSION + "\n")
 
     # checksums: replace the f3d/ lines of SHA256SUMS
     sums_path = os.path.join(out, "SHA256SUMS")

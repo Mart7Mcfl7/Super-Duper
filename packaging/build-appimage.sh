@@ -97,14 +97,20 @@ install -m 644 "$SZ/License.txt" "$APPDIR/usr/share/doc/7-Zip/License.txt"
 install -m 644 "$SZ/readme.txt" "$APPDIR/usr/share/doc/7-Zip/readme.txt"
 "$APPDIR/usr/bin/7zz" i | grep -qE '^ .* Rar5? ' || { echo "the bundled 7-Zip cannot read RAR" >&2; exit 1; }
 
-say "Add the f3d license texts"
+say "Add the f3d license notices"
+# packaging/f3d-licenses/ is made by packaging/fetch-f3d-sources.py from the source
+# archives of f3d and every library in its wheel; the wheel's own files are added on top.
+F3D_DOCS="$PKG/f3d-licenses"
+[[ "$(cat "$F3D_DOCS/VERSION" 2>/dev/null)" == "$F3D_VERSION" ]] \
+    || { echo "packaging/f3d-licenses is not for f3d $F3D_VERSION: run packaging/fetch-f3d-sources.py" >&2; exit 1; }
 F3D_LICENSES="$("$VENV/bin/python" -c '
 import importlib.metadata as m
 print(next(f.locate().parent for f in m.distribution("f3d").files if str(f).endswith("licenses/LICENSE.md")))')"
 mkdir -p "$APPDIR/usr/share/doc/f3d"
-install -m 644 "$F3D_LICENSES/LICENSE.md" "$APPDIR/usr/share/doc/f3d/LICENSE.md"
-install -m 644 "$F3D_LICENSES/THIRD_PARTY_LICENSES.md" "$APPDIR/usr/share/doc/f3d/THIRD_PARTY_LICENSES.md"
-"$VENV/bin/python" -c 'import importlib.metadata as m; print(m.version("f3d"))' > "$APPDIR/usr/share/doc/f3d/VERSION"
+cp -r "$F3D_DOCS/LICENSES" "$APPDIR/usr/share/doc/f3d/LICENSES"
+install -m 644 "$F3D_DOCS/README.txt" "$F3D_DOCS/VERSION" "$APPDIR/usr/share/doc/f3d/"
+install -m 644 "$F3D_LICENSES/LICENSE.md" "$F3D_LICENSES/THIRD_PARTY_LICENSES.md" "$APPDIR/usr/share/doc/f3d/"
+find "$APPDIR/usr/share/doc/f3d" -type d -exec chmod 755 {} + && find "$APPDIR/usr/share/doc/f3d" -type f -exec chmod 644 {} +
 
 if find "$APPDIR" -name testdata -print -quit | grep -q .; then
     echo "A testdata folder ended up in the bundle - refusing to build." >&2; exit 1
