@@ -42,7 +42,8 @@ jobs:
           for m in util grouping matching scanner folder_rules cleanup hashing archives tracing damaged \
                    timing export netfolders migrate make_test_data audio audiocache cache \
                    poolrun fingerprint images videos models meshpreview renderer \
-                   previewcache music worker thumbs compare_dialog review_base preview_panel archives_dialog; do
+                   previewcache music worker thumbs compare_dialog review_base preview_panel archives_dialog \
+                   model_view; do
             echo "== $m"
             python "$m.py" || exit 1
           done

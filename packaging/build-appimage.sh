@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the portable Super Duper app: one AppImage file with everything inside
-# (Python, Qt + the audio/video player, numpy, PyAV, mutagen, blake3, and the official
-# 7-Zip program for looking inside .rar/.7z archives). No test files.
+# (Python, Qt + the audio/video player, numpy, PyAV, mutagen, blake3, the f3d library
+# for the live 3D model view, and the official 7-Zip program for looking inside .rar/.7z
+# archives). No test files.
 #
 #   packaging/build-appimage.sh          ->  dist/Super_Duper-<version>-x86_64.AppImage
 #
@@ -47,6 +48,7 @@ mkdir -p "$BUILD"
     -r "$ROOT/requirements-audio.txt" \
     -r "$ROOT/requirements-images.txt" \
     -r "$ROOT/requirements-video.txt" \
+    -r "$ROOT/requirements-3d.txt" \
     "pyinstaller==$PYINSTALLER_VERSION"
 
 say "Bundle the app with PyInstaller"
@@ -58,6 +60,7 @@ rm -rf "$BUILD/pyinstaller" "$BUILD/dist"
     --workpath "$BUILD/pyinstaller" --specpath "$BUILD/pyinstaller" --distpath "$BUILD/dist" \
     --paths "$ROOT" \
     --exclude-module tkinter \
+    --collect-all f3d \
     "$ROOT/gui.py"
 
 say "Assemble the AppDir"
@@ -88,6 +91,15 @@ install -m 755 "$SZ/7zzs" "$APPDIR/usr/bin/7zz"          # the static build: no 
 install -m 644 "$SZ/License.txt" "$APPDIR/usr/share/doc/7-Zip/License.txt"
 install -m 644 "$SZ/readme.txt" "$APPDIR/usr/share/doc/7-Zip/readme.txt"
 "$APPDIR/usr/bin/7zz" i | grep -qE '^ .* Rar5? ' || { echo "the bundled 7-Zip cannot read RAR" >&2; exit 1; }
+
+say "Add the f3d license texts"
+F3D_LICENSES="$("$VENV/bin/python" -c '
+import importlib.metadata as m
+print(next(f.locate().parent for f in m.distribution("f3d").files if str(f).endswith("licenses/LICENSE.md")))')"
+mkdir -p "$APPDIR/usr/share/doc/f3d"
+install -m 644 "$F3D_LICENSES/LICENSE.md" "$APPDIR/usr/share/doc/f3d/LICENSE.md"
+install -m 644 "$F3D_LICENSES/THIRD_PARTY_LICENSES.md" "$APPDIR/usr/share/doc/f3d/THIRD_PARTY_LICENSES.md"
+"$VENV/bin/python" -c 'import importlib.metadata as m; print(m.version("f3d"))' > "$APPDIR/usr/share/doc/f3d/VERSION"
 
 if find "$APPDIR" -name testdata -print -quit | grep -q .; then
     echo "A testdata folder ended up in the bundle - refusing to build." >&2; exit 1

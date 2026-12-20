@@ -4,6 +4,10 @@ Shows a large picture (or a type icon) and the basic facts about the file that
 is selected in the results tree: type, extension, size, dates, location, and
 the pixel size of an image. Images are decoded in a worker thread, so selecting
 a row never blocks the window.
+
+3D models: with the optional f3d library (model_view.py) the model can be turned with
+the mouse; without it, or when the display has no usable OpenGL, the still picture
+drawn by meshpreview is shown as before.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 import meshpreview
+import model_view
 import renderer
 import thumbs
 import timing
@@ -321,6 +326,7 @@ class PreviewPanel(QFrame):
         self._emitter.done.connect(self._on_image_ready)
         self._cache: dict[str, QPixmap | bool] = {}  # path -> pixmap | False (broken); insertion order = LRU order
         self._model_info: dict[str, str] = {}        # path -> "N triangles, X x Y x Z"
+        self._model_view: model_view.ModelView | None = None  # made the first time a model is shown
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -331,6 +337,12 @@ class PreviewPanel(QFrame):
         self._stack.addWidget(self._picture)
         self._stack.addWidget(self._video)
         layout.addWidget(self._stack, stretch=1)
+        self._hint = QLabel()  # "install the 3D extra" / "no OpenGL here", under a model's still picture
+        self._hint.setWordWrap(True)
+        self._hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._hint.setStyleSheet("color: gray;")
+        self._hint.hide()
+        layout.addWidget(self._hint)
         self._controls = MediaControls(self._video)
         self._controls.error.connect(self._on_play_error)
         self._controls.video_changed.connect(self._on_video_changed)
@@ -366,6 +378,10 @@ class PreviewPanel(QFrame):
     def controls(self) -> "MediaControls":
         return self._controls
 
+    def showing_widget(self) -> QWidget:
+        """What the preview area shows now: the picture, the video, or the 3D view."""
+        return self._stack.currentWidget()
+
     def set_forced_rows(self, keys) -> None:
         """Keep these rows visible even when empty (so panes in the compare view line up)."""
         keys = set(keys)
@@ -390,6 +406,8 @@ class PreviewPanel(QFrame):
         self._controls.release()
         self._controls.hide()
         self._stack.setCurrentWidget(self._picture)
+        self._leave_model_view()
+        self._hint.hide()
         self._path = ""
         self._title.clear()
         self._picture.show_text(EMPTY_TEXT)
@@ -423,6 +441,7 @@ class PreviewPanel(QFrame):
         self._controls.release()  # the previous file stops the moment the selection moves
         self._controls.hide()
         self._stack.setCurrentWidget(self._picture)
+        self._hint.hide()
         self._path = path
         info = QFileInfo(path)
         self._title.setText(os.path.basename(path))
@@ -448,6 +467,7 @@ class PreviewPanel(QFrame):
             self._fields["Created"].setText("unavailable")
             self._fields["Dimensions"].setText("")
             self._picture.show_text("This file can no longer be read\n(moved, deleted or no access)")
+            self._leave_model_view()
             self._apply_conditional_rows()
             return
         self._fields["Size"].setText(util.format_size_exact(st.st_size))
@@ -484,6 +504,13 @@ class PreviewPanel(QFrame):
                 self._picture.show_text("Drawing model...")
                 self._pool.clear()
                 self._pool.start(_PreviewTask(path, self._emitter))
+            # The still picture is still drawn (it gives the Model facts and the list
+            # thumbnail, and is the fallback); the 3D view goes in front of it.
+            if not self._show_in_model_view(path, st.st_size):
+                self._show_model_hint()
+        elif self._show_in_model_view(path, st.st_size):
+            self._fields["Dimensions"].setText("")
+            self._picture.show_pixmap(self._type_icon(info))   # behind the view, and if it fails
         else:
             self._fields["Dimensions"].setText("")
             self._picture.show_pixmap(self._type_icon(info))
@@ -494,9 +521,68 @@ class PreviewPanel(QFrame):
                 if is_video:
                     self._stack.setCurrentWidget(self._video)
                 self._controls.load(path, want_picture=is_video, autoplay=self.autoplay)
+        if self._stack.currentWidget() is not self._model_view:
+            self._leave_model_view()
         self._apply_conditional_rows()
 
     # --- internals ---
+
+    def _show_in_model_view(self, path: str, size: int) -> bool:
+        """Put `path` in the interactive 3D view when f3d and OpenGL can do it."""
+        if model_view.status()[0] != "ok" or not model_view.can_show(path, size):
+            return False
+        if self._model_view is None:
+            try:
+                view = model_view.ModelView()
+            except Exception as exc:   # e.g. OpenGL widgets unsupported here
+                model_view.mark_broken(str(exc))
+                return False
+            view.failed.connect(self._on_view_failed)
+            view.load_failed.connect(self._on_view_load_failed)
+            view.loaded.connect(self._on_view_loaded)
+            self._stack.addWidget(view)
+            self._model_view = view
+        if self._model_view.is_dead():
+            return False
+        self._stack.setCurrentWidget(self._model_view)
+        if path not in (self._model_view.current_path(), self._model_view.pending_path()):
+            self._model_view.load(path)
+        return True
+
+    def _leave_model_view(self) -> None:
+        """The selection is not a model in the 3D view: let it forget the old one."""
+        if self._model_view is not None:
+            self._model_view.release()
+
+    def _show_model_hint(self) -> None:
+        """Under a model's still picture: why it cannot be turned with the mouse."""
+        state = model_view.status()[0]
+        if state == "missing":
+            self._hint.setText(model_view.INSTALL_HINT)
+        elif state == "no-gl":
+            self._hint.setText(model_view.NO_GL_HINT)
+        else:
+            self._hint.hide()
+            return
+        self._hint.show()
+
+    def _on_view_failed(self, _reason: str) -> None:
+        """No OpenGL after all: show the still picture (model_view stops offering itself)."""
+        if self._stack.currentWidget() is self._model_view:
+            self._stack.setCurrentWidget(self._picture)
+            if self._path and meshpreview.is_model(self._path):
+                self._show_model_hint()
+
+    def _on_view_load_failed(self, path: str, _message: str) -> None:
+        if path == self._path and self._stack.currentWidget() is self._model_view:
+            self._stack.setCurrentWidget(self._picture)   # still picture, or the type icon
+
+    def _on_view_loaded(self, path: str, facts: str) -> None:
+        if path != self._path or not facts or meshpreview.is_model(path):
+            return   # meshpreview's facts (triangles, size) win for the files it reads
+        self._fields["Model"].setText(facts)
+        self._apply_conditional_rows()
+        self.facts_changed.emit()
 
     def _set_rows_visible(self, visible: bool) -> None:
         for i in range(self._form.rowCount()):

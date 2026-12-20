@@ -1,0 +1,5 @@
+# Optional: turn 3D models with the mouse in the preview panel (hold the left button
+# and drag; wheel to zoom). Without it the preview shows a still picture, as before.
+# f3d (BSD 3-Clause) is a plain pip wheel (about 80 MB, it bundles VTK and the
+# format readers): no system packages, no sudo. Needs an OpenGL-capable desktop.
+f3d>=4.0.1,<5

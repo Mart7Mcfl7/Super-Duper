@@ -50,6 +50,7 @@ Optional extras, installed the same way (the app tells you if a button needs one
     .venv/bin/pip install -r requirements-audio.txt     # music duplicates (av, numpy, mutagen)
     .venv/bin/pip install -r requirements-images.txt    # similar pictures (numpy)
     .venv/bin/pip install -r requirements-video.txt     # similar videos (av + numpy)
+    .venv/bin/pip install -r requirements-3d.txt        # turn 3D models with the mouse (f3d, ~80 MB)
 
 ### Upgrading from "Duplicate File Finder"
 Early builds were called Duplicate File Finder and kept their data in `~/.local/share/gui.py/` and `~/.config/DupeFinder/`. On first start Super Duper **copies** your Undo history, music cache and settings to `~/.local/share/super-duper/` and `~/.config/SuperDuper/` (never overwriting anything already there). The old files are left in place as a backup and can be deleted once you are happy.
@@ -129,7 +130,9 @@ If something feels slow, run `SUPERDUPER_TIMING=1 ./run.sh`: the app then writes
 ## 3D model previews
 `meshpreview.py` draws STL models itself (numpy to read the triangles, Qt to draw them), so it works wherever the app does with no extra install beyond `numpy`. Very large meshes are thinned first, so a model of a million triangles still draws in well under a second. The picture is for recognising a model, not measuring it.
 
-It is built so another renderer can be added later without touching the rest of the app, for example the optional [F3D](https://f3d.app/) viewer (BSD licence), which looks nicer and reads more formats: write one small function `backend(path, size, budget) -> (QImage, info) | None` and call `meshpreview.register_backend(backend, first=True)`. Backends are tried in order and the built-in renderer is always the fallback. New file formats are one entry in `meshpreview.LOADERS`.
+**Turning a model with the mouse (optional).** With the f3d library installed (`.venv/bin/pip install -r requirements-3d.txt`; the portable app includes it), the preview panel shows the selected model in a live 3D view: hold the left mouse button and drag to turn it, use the wheel to zoom, drag with the middle button (or Shift + left) to move it, and double-click to go back to the first view. It also shows OBJ, PLY, 3MF, AMF, OFF, glTF/GLB, FBX, COLLADA, 3DS, VRML, VTK, Alembic and Draco files, and STEP, IGES, BREP, FreeCAD and IFC files up to 30 MB (these are turned into triangles while loading, which takes a while for big ones). Finding similar models and the list thumbnails still use the built-in renderer (STL only). Without f3d, or on a display without OpenGL 3.2 (some remote desktops and virtual machines), the still picture is shown as before; `SUPER_DUPER_NO_F3D=1` turns the live view off.
+
+The still-picture renderer is built so another renderer can be added later without touching the rest of the app: write one small function `backend(path, size, budget) -> (QImage, info) | None` and call `meshpreview.register_backend(backend, first=True)`. Backends are tried in order and the built-in renderer is always the fallback. New file formats are one entry in `meshpreview.LOADERS`.
 
 ## Music duplicates (optional)
 The base app needs only `requirements.txt`. Music matching needs three more packages, all plain `pip` wheels (no system packages, no `sudo`, no separate FFmpeg install - PyAV bundles it):
@@ -208,3 +211,5 @@ Versions up to and including v0.1.9-beta were released under the MIT License.
 The AppImage also contains third-party software under its own licenses (GPL, LGPL and others). Each release with an AppImage includes a `-sources.tar` file with the matching source code.
 
 The AppImage includes parts of the 7-Zip program (the `7zz` command-line tool, run as a separate program), Copyright (C) Igor Pavlov. 7-Zip is licensed under the GNU LGPL, with some parts under the BSD 3-clause and 2-clause licenses and the RAR decompression code under the GNU LGPL with the unRAR license restriction: the unRAR code may not be used to develop a RAR (WinRAR) compatible archiver. The full 7-Zip license is included in the AppImage (`usr/share/doc/7-Zip/License.txt`), and the 7-Zip source code is available at [www.7-zip.org](https://www.7-zip.org/) and in the release's `-sources.tar`.
+
+The AppImage includes the f3d library (the live 3D view), Copyright 2019-2021 Kitware SAS, 2021-2025 Michael Migliore and Mathieu Westphal, 2025 F3D-APP Foundation, under the BSD 3-Clause License, with the third-party libraries it bundles under their own licenses. Its license texts are included in the AppImage (`usr/share/doc/f3d/`). Super Duper is not affiliated with or endorsed by the f3d project.

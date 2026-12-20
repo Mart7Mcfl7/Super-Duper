@@ -3513,6 +3513,13 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
     window._groups = []
     window._populate([])
 
+    # The portable app bundles f3d (the live 3D view): it must load and find its readers.
+    if getattr(sys, "frozen", False):
+        import model_view
+        assert model_view.f3d_module() is not None, f"bundled f3d does not load: {model_view.status()}"
+        assert {"stl", "obj", "3mf", "step"} <= model_view.readable_extensions(), \
+            sorted(model_view.readable_extensions())
+
     _selftest_archives(window)
 
 
