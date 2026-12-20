@@ -34,6 +34,10 @@ SEVENZIP_BIN_SHA256="2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922
 SEVENZIP_SRC="7z2606-src.tar.xz"
 SEVENZIP_SRC_SHA256="a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4"
 
+# f3d (live 3D view) is pinned exactly: packaging/fetch-f3d-sources.py holds the sources
+# and licences of this version's wheel, and must be updated together with it.
+F3D_VERSION="$(sed -n 's/^F3D_VERSION = "\(.*\)"/\1/p' "$PKG/fetch-f3d-sources.py")"
+
 VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
 OUT="$ROOT/dist/Super_Duper-$VERSION-x86_64.AppImage"
 
@@ -49,6 +53,7 @@ mkdir -p "$BUILD"
     -r "$ROOT/requirements-images.txt" \
     -r "$ROOT/requirements-video.txt" \
     -r "$ROOT/requirements-3d.txt" \
+    "f3d==$F3D_VERSION" \
     "pyinstaller==$PYINSTALLER_VERSION"
 
 say "Bundle the app with PyInstaller"
@@ -139,3 +144,5 @@ sha256sum "$OUT"
 echo
 echo "Release reminder: the -sources.tar must include the 7-Zip source:"
 echo "  $SZ/$SEVENZIP_SRC"
+echo "and f3d's sources and licence notices (needs this build environment):"
+echo "  python3 packaging/fetch-f3d-sources.py <the Super_Duper-<version>-sources folder>"
