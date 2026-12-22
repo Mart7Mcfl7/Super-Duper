@@ -69,6 +69,14 @@ rm -rf "$BUILD/pyinstaller" "$BUILD/dist"
     --collect-all f3d \
     "$ROOT/gui.py"
 
+# f3d and Qt both bring a libavcodec.so (and libavutil.so) of the same name. PyInstaller
+# links one of them into the top folder, which is searched first: it must be Qt's, or the
+# player ends the app on the first video (f3d's copy has almost no codecs).
+INTERNAL="$BUILD/dist/super-duper/_internal"
+for lib in "$INTERNAL"/PySide6/Qt/lib/lib{av,sw}*.so.*; do
+    ln -sfn "PySide6/Qt/lib/$(basename "$lib")" "$INTERNAL/$(basename "$lib")"
+done
+
 say "Assemble the AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib"

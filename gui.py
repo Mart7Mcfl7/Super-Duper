@@ -3622,6 +3622,9 @@ def run_selftest(window: MainWindow, testdata: str) -> None:
         assert model_view.f3d_module() is not None, f"bundled f3d does not load: {model_view.status()}"
         assert {"stl", "obj", "3mf", "step"} <= model_view.readable_extensions(), \
             sorted(model_view.readable_extensions())
+        with tempfile.TemporaryDirectory() as clip_dir:
+            played = model_view.selftest_player_with_f3d(clip_dir)
+        assert played == "ok", played
 
     _selftest_archives(window)
     _selftest_folders(window)

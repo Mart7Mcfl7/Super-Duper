@@ -22,6 +22,7 @@ itself needs a real OpenGL display and is checked by hand.
 from __future__ import annotations
 
 import os
+import time
 from typing import Optional
 
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
@@ -59,8 +60,25 @@ _broken = ""           # the view failed at runtime: f3d is not used again this 
 _extensions: Optional[frozenset] = None
 
 
+def _load_qt_ffmpeg_first() -> None:
+    """Have Qt load its FFmpeg libraries before f3d loads its own.
+
+    Both ship a libavcodec.so.<n> with the same name, and a process gets only one: the
+    first. f3d's is cut down to almost nothing, and with it Qt's player ends the whole
+    app ("undefined symbol: avpriv_...") on the first video or song. Qt's is complete,
+    and f3d works with it."""
+    if QGuiApplication.instance() is None:
+        return
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer
+        QMediaPlayer()     # makes Qt load its player plugin, and FFmpeg with it
+    except Exception:
+        pass   # no player then, but the 3D view still works
+
+
 def _import_f3d():
     """Import f3d (a separate function so the self-test can pretend it is missing)."""
+    _load_qt_ffmpeg_first()
     import f3d
     try:
         f3d.Log.set_verbose_level(f3d.Log.VerboseLevel.ERROR)  # no progress bars on the terminal
@@ -483,6 +501,46 @@ def _reset_for_test() -> None:
     _f3d, _import_error, _gl_problem, _broken, _extensions = None, "", None, "", None
 
 
+def selftest_player_with_f3d(folder: str) -> str:
+    """Play a small video with f3d loaded: the two bring FFmpeg libraries of the same name,
+    and the wrong one ends the process. Really decodes frames; needs f3d and av (PyAV)."""
+    try:
+        import av
+        import numpy as np
+    except ImportError:
+        return "skipped: av is not installed"
+    if f3d_module() is None:
+        return "skipped: f3d is not installed"
+    from PySide6.QtCore import QUrl
+    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+
+    clip = os.path.join(folder, "f3d-player-check.mp4")
+    with av.open(clip, "w") as out:
+        stream = out.add_stream("mpeg4", rate=25)
+        cc = stream.codec_context
+        cc.width, cc.height, cc.pix_fmt = 128, 128, "yuv420p"
+        for i in range(50):
+            frame = av.VideoFrame.from_ndarray(np.full((128, 128, 3), i * 5, np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    frames = []
+    player, sink = QMediaPlayer(), QVideoSink()
+    sink.videoFrameChanged.connect(lambda f: frames.append(1) if f.isValid() else None)
+    player.setVideoSink(sink)
+    player.setSource(QUrl.fromLocalFile(clip))
+    player.play()
+    end = time.monotonic() + 15
+    while len(frames) < 5 and time.monotonic() < end:
+        QGuiApplication.processEvents()
+        time.sleep(0.01)
+    player.stop()
+    player.setSource(QUrl())
+    assert len(frames) >= 5, f"no video with f3d loaded: {player.errorString()} ({len(frames)} frames)"
+    return "ok"
+
+
 def _selftest() -> None:
     """The decisions around the view, without f3d or a display. The OpenGL drawing
     itself cannot run headless: it is tried by hand on a real desktop."""
@@ -652,6 +710,9 @@ def _selftest() -> None:
     finally:
         _import_f3d = real_import
         _reset_for_test()
+    try:
+        print("player with f3d loaded:", selftest_player_with_f3d(td))
+    finally:
         shutil.rmtree(td, ignore_errors=True)
     print("model_view self-test OK")
 
