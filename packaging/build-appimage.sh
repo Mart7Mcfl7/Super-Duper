@@ -9,7 +9,8 @@
 # Work files go to packaging/build/ (its own venv; your .venv is not touched).
 # After building, the AppImage is checked with --selftest and --selftest-workers.
 # Note: the AppImage runs on Linux systems with the same or a NEWER glibc than the
-# build machine. Build on an older distro (or in CI) for wider compatibility.
+# build machine. Releases are built with packaging/build-release.sh, which runs this script
+# in an Ubuntu 24.04 container.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,7 +39,7 @@ SEVENZIP_SRC_SHA256="a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb
 # and licences of this version's wheel, and must be updated together with it.
 F3D_VERSION="$(sed -n 's/^F3D_VERSION = "\(.*\)"/\1/p' "$PKG/fetch-f3d-sources.py")"
 
-VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
+VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 OUT="$ROOT/dist/Super_Duper-$VERSION-x86_64.AppImage"
 
 say() { printf '\n== %s\n' "$*"; }

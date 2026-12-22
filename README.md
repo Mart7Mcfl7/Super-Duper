@@ -27,7 +27,9 @@ Download `Super_Duper-<version>-x86_64.AppImage` from the [latest release](https
 
 (or in your file manager: Properties, Permissions, "Allow executing file as program", then double-click). It is one file with everything inside: Python, Qt with the audio/video player, and all the optional extras (music, pictures, videos, 3D models), so there is nothing to install. It keeps its settings, Undo log and caches in the same places as the source version, so you can switch between them.
 
-The AppImage is built on Ubuntu 26.04 and needs a Linux system at least that new (glibc 2.43). On an older system, run from source instead. If it does not start, your system may be missing FUSE (`libfuse2` / `fuse3`); `./Super_Duper-*-x86_64.AppImage --appimage-extract-and-run` works without it.
+**To add it to your app menu:** move the file to `~/Applications/`, then use a tool such as [Gear Lever](https://github.com/mijorus/gearlever) or your desktop's menu editor. **To update:** download the new version and replace the old file; your settings and Undo history are kept.
+
+The AppImage is built on Ubuntu 24.04 and needs a Linux system with glibc 2.39 or newer: Ubuntu 24.04, Linux Mint 22, Debian 13, or a current Fedora or Arch. On an older system, run from source instead. If it does not start, your system may be missing FUSE (`libfuse2` / `fuse3`); `./Super_Duper-*-x86_64.AppImage --appimage-extract-and-run` works without it.
 
 ### From source
 Requires Python 3 and a desktop session (the GUI uses PySide6).
@@ -120,6 +122,8 @@ folder.
     packaging/build-appimage.sh
 
 Builds `dist/Super_Duper-<version>-x86_64.AppImage` in its own environment (`packaging/build/`, your `.venv` is not touched) with PyInstaller and a checksum-verified `appimagetool`, then runs both GUI checks on the result. The AppImage runs on systems with the same or a newer glibc than the build machine.
+
+Releases are built with `packaging/build-release.sh <version>` (needs Docker): it builds the last commit in an Ubuntu 24.04 container, with the exact library versions in `packaging/constraints.txt`.
 
 ## Speed on big models and network shares
 Model previews are drawn in a separate process, so drawing never holds up the window, and every finished picture is cached on disk next to the Undo log (`previews-cache.sqlite`, at most 300 MB, redrawn if the file changes), so clicking a file you have seen before, or restarting the app, shows it at once. Thumbnails of 3D models on a network share are drawn in the background, one at a time and only while the app is idle (they pause for two seconds after each click, and during scans and other work), so browsing a NAS is never held up by them; until a big model's thumbnail is ready its row shows a "3D" tile, and selecting the file draws it at once (the preview caches its thumbnail too). Thumbnails for rows you have scrolled past are skipped.

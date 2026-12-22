@@ -1,0 +1,10 @@
+# Exact versions bundled in the released AppImage, so the build can be repeated and the
+# release's -sources.tar matches it. Change these together with the sources.
+av==19.0.2
+blake3==1.0.12
+f3d==4.0.1
+mutagen==1.48.1
+numpy==2.5.5
+PySide6-Addons==6.12.1
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
